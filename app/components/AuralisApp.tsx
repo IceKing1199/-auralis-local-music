@@ -55,7 +55,7 @@ import {
   saveUser,
   setSessionEmail,
 } from "../music/db";
-import { collectDirectoryFiles, formatBytes, formatDuration, importAudioFiles } from "../music/importer";
+import { collectDirectoryFiles, formatBytes, formatDuration, importMediaFiles } from "../music/importer";
 import type { ReadableDirectoryHandle, ReadableFileHandle } from "../music/importer";
 import type { AppSettings, ImportResult, LibraryView, PlayerSnapshot, Playlist, Track } from "../music/types";
 import { useAuralisPlayer } from "../music/useAuralisPlayer";
@@ -93,6 +93,14 @@ interface PickerWindow extends Window {
 }
 
 const folderInputAttributes: Record<string, string> = { webkitdirectory: "" };
+const mediaInputAccept = [
+  "audio/*",
+  "video/*",
+  ".mp3", ".wav", ".wave", ".aac", ".m4a", ".m4b", ".ogg", ".oga", ".opus", ".flac",
+  ".weba", ".aif", ".aiff", ".alac", ".amr", ".wma", ".ape", ".wv", ".mid", ".midi",
+  ".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mkv", ".avi", ".mpeg", ".mpg", ".ts",
+  ".m2ts", ".3gp", ".3g2", ".wmv", ".flv",
+].join(",");
 
 function getGreeting() {
   const hour = new Date().getHours();
@@ -363,7 +371,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     setImportProgress({ done: 0, total: files.length });
     const existing = new Set(userTracks.map((track) => track.id));
     try {
-      const result = await importAudioFiles(files, existing, handles, (done, total) => setImportProgress({ done, total }));
+      const result = await importMediaFiles(files, existing, handles, (done, total) => setImportProgress({ done, total }));
       if (result.imported.length) {
         await saveTracks(result.imported);
         setUserTracks((current) => [...result.imported, ...current]);
@@ -385,7 +393,11 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
         const picker = window as PickerWindow;
         const handles = await picker.showOpenFilePicker!({
           multiple: true,
-          types: [{ description: "Аудиофайлы", accept: { "audio/*": [".mp3", ".wav", ".aac", ".m4a", ".ogg", ".oga", ".flac"] } }],
+          excludeAcceptAllOption: false,
+          types: [
+            { description: "Аудиофайлы", accept: { "audio/*": [".mp3", ".wav", ".aac", ".m4a", ".ogg", ".oga", ".opus", ".flac", ".weba"] } },
+            { description: "Видеофайлы", accept: { "video/*": [".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mkv", ".avi", ".mpeg", ".mpg", ".3gp"] } },
+          ],
         });
         const files = await Promise.all(handles.map((handle) => handle.getFile()));
         const map = new Map<File, unknown>();
@@ -608,8 +620,35 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
       }}
     >
       <audio ref={audioRef} className="visually-hidden" preload="metadata" />
-      <input ref={fileInputRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" multiple accept="audio/*,.flac,.m4a,.aac,.ogg,.oga" onChange={(event) => void processFiles(Array.from(event.currentTarget.files ?? []))} />
-      <input ref={folderInputRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" multiple accept="audio/*,.flac,.m4a,.aac,.ogg,.oga" {...folderInputAttributes} onChange={(event) => void processFiles(Array.from(event.currentTarget.files ?? []))} />
+      <input
+        ref={fileInputRef}
+        className="visually-hidden"
+        type="file"
+        tabIndex={-1}
+        aria-hidden="true"
+        multiple
+        accept={mediaInputAccept}
+        onChange={(event) => {
+          const selected = Array.from(event.currentTarget.files ?? []);
+          event.currentTarget.value = "";
+          void processFiles(selected);
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        className="visually-hidden"
+        type="file"
+        tabIndex={-1}
+        aria-hidden="true"
+        multiple
+        accept={mediaInputAccept}
+        {...folderInputAttributes}
+        onChange={(event) => {
+          const selected = Array.from(event.currentTarget.files ?? []);
+          event.currentTarget.value = "";
+          void processFiles(selected);
+        }}
+      />
 
       <Sidebar
         view={view}
@@ -730,7 +769,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
         <div className="drop-zone" aria-live="polite">
           <UploadSimple weight="duotone" />
           <strong>Отпустите файлы, чтобы добавить их</strong>
-          <span>MP3, WAV, AAC/M4A, OGG и FLAC</span>
+          <span>Аудио и видео с аудиодорожкой</span>
         </div>
       )}
       {importProgress && <ImportProgress progress={importProgress} />}
@@ -870,7 +909,7 @@ function Topbar({ search, setSearch, searchRef, importMenuOpen, setImportMenuOpe
         </button>
         {importMenuOpen && (
           <div className="import-menu">
-            <button type="button" onClick={onFiles}><FileAudio /><span><strong>Выбрать файлы</strong><small>Отдельные аудиотреки</small></span></button>
+            <button type="button" onClick={onFiles}><FileAudio /><span><strong>Выбрать файлы</strong><small>Аудио или видео с аудиодорожкой</small></span></button>
             <button type="button" onClick={onFolder}><FolderOpen /><span><strong>Выбрать папку</strong><small>Сохранить доступ, если браузер позволяет</small></span></button>
           </div>
         )}
@@ -901,7 +940,7 @@ function HomeView({ tracks, userTrackCount, playlists, player, onFiles, onFolder
         <section className="onboarding-strip">
           <div className="onboarding-icon"><UploadSimple weight="duotone" /></div>
           <div><strong>Начните с вашей медиатеки</strong><p>Файлы остаются на устройстве. Auralis считывает теги и обложки локально.</p></div>
-          <div className="onboarding-actions"><button className="button button--primary" type="button" onClick={onFiles}>Выбрать треки</button><button className="button" type="button" onClick={onFolder}>Открыть папку</button></div>
+          <div className="onboarding-actions"><button className="button button--primary" type="button" onClick={onFiles}>Выбрать файлы</button><button className="button" type="button" onClick={onFolder}>Открыть папку</button></div>
         </section>
       )}
       {current && (

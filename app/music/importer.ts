@@ -39,7 +39,14 @@ export interface ReadableDirectoryHandle {
   values(): AsyncIterableIterator<ReadableFileHandle | ReadableDirectoryHandle>;
 }
 
-const supportedExtensions = new Set(["mp3", "wav", "aac", "m4a", "ogg", "oga", "flac"]);
+const mediaExtensions = new Set([
+  // Audio containers and codecs commonly exposed by desktop and mobile pickers.
+  "mp3", "wav", "wave", "aac", "m4a", "m4b", "mp4a", "ogg", "oga", "opus", "flac", "weba",
+  "aif", "aiff", "aifc", "alac", "amr", "3ga", "wma", "ape", "wv", "mid", "midi",
+  // Video containers can be played as audio-only sources by HTMLMediaElement.
+  "mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi", "mpeg", "mpg", "ts", "m2ts", "3gp",
+  "3g2", "wmv", "flv",
+]);
 const accentPalette = ["#9b72ff", "#f27a68", "#5ca7d6", "#d59a72", "#a48bc8", "#79a99a"];
 
 function extensionOf(file: File) {
@@ -51,10 +58,14 @@ function stripExtension(name: string) {
 }
 
 function canBrowserAttempt(file: File) {
-  if (!supportedExtensions.has(extensionOf(file))) return false;
-  const audio = document.createElement("audio");
-  if (!file.type) return true;
-  return audio.canPlayType(file.type) !== "" || file.type === "audio/flac";
+  if (!file.size) return false;
+  const mime = file.type.toLowerCase();
+  if (mime.startsWith("audio/") || mime.startsWith("video/")) return true;
+  if (mediaExtensions.has(extensionOf(file))) return true;
+
+  // Some mobile file providers expose valid media as an unknown binary file.
+  // Let the browser try to read those instead of rejecting them before parsing.
+  return !mime || mime === "application/octet-stream";
 }
 
 async function digestId(file: File) {
@@ -159,7 +170,7 @@ async function parseTrack(file: File, fileHandle?: unknown): Promise<Track> {
   };
 }
 
-export async function importAudioFiles(
+export async function importMediaFiles(
   files: File[],
   existingIds: Set<string>,
   handles?: Map<File, unknown>,

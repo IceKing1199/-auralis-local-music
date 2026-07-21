@@ -1,4 +1,4 @@
-const CACHE_NAME = "auralis-shell-v3";
+const CACHE_NAME = "auralis-shell-v4";
 const appUrl = (path) => new URL(path, self.registration.scope).toString();
 const APP_SHELL = appUrl("./");
 const CORE_ASSETS = [
