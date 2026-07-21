@@ -1,5 +1,6 @@
 import "jsmediatags/dist/jsmediatags.min.js";
-import type { ImportResult, Track } from "./types";
+import { scopedTrackId } from "./db";
+import type { ImportResult, LibraryScope, Track } from "./types";
 
 interface MediaPicture {
   data?: number[];
@@ -146,17 +147,19 @@ function readDuration(file: File) {
   });
 }
 
-async function parseTrack(file: File, fileHandle?: unknown): Promise<Track> {
-  const [id, tags, duration] = await Promise.all([digestId(file), readTags(file), readDuration(file)]);
+async function parseTrack(file: File, fingerprint: string, scope: LibraryScope, fileHandle?: unknown): Promise<Track> {
+  const [tags, duration] = await Promise.all([readTags(file), readDuration(file)]);
   const trackNumber = tags.track ? String(tags.track).split("/")[0] : "";
   const title = String(tags.title || stripExtension(file.name)).trim();
   const artist = String(tags.artist || tags.albumartist || "Неизвестный исполнитель").trim();
   const album = String(tags.album || folderNameOf(file) || "Без альбома").trim();
   const year = Number.parseInt(String(tags.year || ""), 10);
-  const paletteIndex = Number.parseInt(id.slice(-2), 16) % accentPalette.length;
+  const paletteIndex = Number.parseInt(fingerprint.slice(-2), 16) % accentPalette.length;
 
   return {
-    id,
+    id: scopedTrackId(scope, fingerprint),
+    ownerId: scope,
+    fingerprint,
     title: trackNumber ? `${title}` : title,
     artist,
     album,
@@ -179,7 +182,8 @@ async function parseTrack(file: File, fileHandle?: unknown): Promise<Track> {
 
 export async function importMediaFiles(
   files: File[],
-  existingIds: Set<string>,
+  existingFingerprints: Set<string>,
+  scope: LibraryScope,
   handles?: Map<File, unknown>,
   onProgress?: (done: number, total: number) => void,
 ): Promise<ImportResult> {
@@ -192,10 +196,10 @@ export async function importMediaFiles(
       batch.map(async (file) => {
         if (!canBrowserAttempt(file)) return { file, kind: "unsupported" as const };
         try {
-          const id = await digestId(file);
-          if (existingIds.has(id)) return { file, kind: "duplicate" as const };
-          const track = await parseTrack(file, handles?.get(file));
-          existingIds.add(track.id);
+          const fingerprint = await digestId(file);
+          if (existingFingerprints.has(fingerprint)) return { file, kind: "duplicate" as const };
+          const track = await parseTrack(file, fingerprint, scope, handles?.get(file));
+          existingFingerprints.add(fingerprint);
           return { file, kind: "track" as const, track };
         } catch (error) {
           return {

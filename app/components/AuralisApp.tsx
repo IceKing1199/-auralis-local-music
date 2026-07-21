@@ -43,17 +43,22 @@ import {
 import type { FormEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  GUEST_SCOPE,
   createPasswordRecord,
   deletePlaylistRecord,
   deleteTrack,
   getSessionEmail,
   getUser,
   hashPassword,
+  libraryScopeFor,
   loadPlayerSnapshot,
   loadPlaylists,
   loadSettings,
   loadTracks,
+  migrateLegacyLibrary,
+  moveLibraryScope,
   resetLocalData,
+  savePlayerSnapshot,
   savePlaylist,
   saveSettings,
   saveTracks,
@@ -202,31 +207,39 @@ export default function AuralisApp() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([loadTracks(), loadPlaylists(), loadPlayerSnapshot(), loadSettings(), getSessionEmail()])
-      .then(([tracks, playlists, snapshot, settings, sessionEmail]) => {
-        const legacyPlaylists = playlists.filter((playlist) => playlist.id.startsWith("demo:"));
-        const cleanedPlaylists = playlists
-          .filter((playlist) => !playlist.id.startsWith("demo:"))
-          .map((playlist) => ({ ...playlist, trackIds: playlist.trackIds.filter((id) => !id.startsWith("demo:")) }));
-        const changedPlaylists = cleanedPlaylists.filter((playlist) => {
-          const original = playlists.find((item) => item.id === playlist.id);
-          return original?.trackIds.length !== playlist.trackIds.length;
+    const loadInitialData = async () => {
+      const sessionEmail = await getSessionEmail();
+      const scope = libraryScopeFor(sessionEmail);
+      await migrateLegacyLibrary(scope);
+      const [tracks, playlists, snapshot, settings] = await Promise.all([
+        loadTracks(scope),
+        loadPlaylists(scope),
+        loadPlayerSnapshot(scope),
+        loadSettings(scope),
+      ]);
+      const legacyPlaylists = playlists.filter((playlist) => playlist.id.startsWith("demo:"));
+      const cleanedPlaylists = playlists
+        .filter((playlist) => !playlist.id.startsWith("demo:"))
+        .map((playlist) => ({ ...playlist, trackIds: playlist.trackIds.filter((id) => !id.startsWith("demo:")) }));
+      const changedPlaylists = cleanedPlaylists.filter((playlist) => {
+        const original = playlists.find((item) => item.id === playlist.id);
+        return original?.trackIds.length !== playlist.trackIds.length;
+      });
+      void Promise.all([
+        ...legacyPlaylists.map((playlist) => deletePlaylistRecord(playlist.id, scope)),
+        ...changedPlaylists.map((playlist) => savePlaylist(playlist, scope)),
+      ]);
+      if (active) {
+        setInitialData({
+          tracks,
+          playlists: cleanedPlaylists,
+          snapshot,
+          settings: { reduceMotion: settings?.reduceMotion ?? defaultSettings.reduceMotion },
+          sessionEmail,
         });
-        void Promise.all([
-          ...legacyPlaylists.map((playlist) => deletePlaylistRecord(playlist.id)),
-          ...changedPlaylists.map((playlist) => savePlaylist(playlist)),
-        ]);
-        if (active) {
-          setInitialData({
-            tracks,
-            playlists: cleanedPlaylists,
-            snapshot,
-            settings: { reduceMotion: settings?.reduceMotion ?? defaultSettings.reduceMotion },
-            sessionEmail,
-          });
-        }
-      })
-      .catch(() => active && setLoadError("Локальное хранилище недоступно. Проверьте настройки приватности браузера."));
+      }
+    };
+    void loadInitialData().catch(() => active && setLoadError("Локальное хранилище недоступно. Проверьте настройки приватности браузера."));
     if ("serviceWorker" in navigator) {
       void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => undefined);
     }
@@ -260,6 +273,7 @@ export default function AuralisApp() {
 }
 
 function LoadedAuralis({ initial }: { initial: InitialData }) {
+  const libraryScope = libraryScopeFor(initial.sessionEmail);
   const [userTracks, setUserTracks] = useState(initial.tracks);
   const [userPlaylists, setUserPlaylists] = useState(initial.playlists);
   const [settings, setSettingsState] = useState(initial.settings);
@@ -303,8 +317,8 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
   const playlists = userPlaylists;
 
   const persistSnapshot = useCallback((snapshot: PlayerSnapshot) => {
-    void import("../music/db").then(({ savePlayerSnapshot }) => savePlayerSnapshot(snapshot));
-  }, []);
+    void savePlayerSnapshot(snapshot, libraryScope);
+  }, [libraryScope]);
 
   const markPlayed = useCallback((trackId: string) => {
     const timestamp = Date.now();
@@ -313,10 +327,10 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
         ? { ...track, lastPlayed: timestamp, playCount: track.playCount + 1 }
         : track);
       const changed = updated.find((track) => track.id === trackId);
-      if (changed) void saveTracks([changed]);
+      if (changed) void saveTracks([changed], libraryScope);
       return updated;
     });
-  }, []);
+  }, [libraryScope]);
 
   const player = useAuralisPlayer({
     tracks,
@@ -381,18 +395,18 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
 
   const updateSettings = useCallback((next: AppSettings) => {
     setSettingsState(next);
-    void saveSettings(next);
-  }, []);
+    void saveSettings(next, libraryScope);
+  }, [libraryScope]);
 
   const processFiles = useCallback(async (files: File[], handles?: Map<File, unknown>) => {
     if (!files.length) return;
     setImportMenuOpen(false);
     setImportProgress({ done: 0, total: files.length });
-    const existing = new Set(userTracks.map((track) => track.id));
+    const existing = new Set(userTracks.map((track) => track.fingerprint ?? track.id));
     try {
-      const result = await importMediaFiles(files, existing, handles, (done, total) => setImportProgress({ done, total }));
+      const result = await importMediaFiles(files, existing, libraryScope, handles, (done, total) => setImportProgress({ done, total }));
       if (result.imported.length) {
-        await saveTracks(result.imported);
+        await saveTracks(result.imported, libraryScope);
         setUserTracks((current) => [...result.imported, ...current]);
         notify(collectionLabel(result.imported.length, "трек добавлен", "трека добавлено", "треков добавлено"));
       }
@@ -404,7 +418,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
       setImportProgress(null);
       void refreshStorage();
     }
-  }, [notify, refreshStorage, userTracks]);
+  }, [libraryScope, notify, refreshStorage, userTracks]);
 
   const pickFiles = useCallback(async () => {
     try {
@@ -448,32 +462,32 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     setUserTracks((current) => {
       const updated = current.map((track) => track.id === trackId ? { ...track, favorite: !track.favorite } : track);
       const changed = updated.find((track) => track.id === trackId);
-      if (changed) void saveTracks([changed]);
+      if (changed) void saveTracks([changed], libraryScope);
       return updated;
     });
-  }, []);
+  }, [libraryScope]);
 
   const saveTrackMedia = useCallback((trackId: string, edits: TrackMediaEdits) => {
     setUserTracks((current) => {
       const updated = current.map((track) => track.id === trackId ? { ...track, ...edits } : track);
       const changed = updated.find((track) => track.id === trackId);
-      if (changed) void saveTracks([changed]);
+      if (changed) void saveTracks([changed], libraryScope);
       return updated;
     });
     setTrackEditor(null);
     notify("Обложка и текст сохранены");
-  }, [notify]);
+  }, [libraryScope, notify]);
 
   const saveAlbumCover = useCallback((album: AlbumGroup, cover?: string) => {
     const ids = new Set(album.tracks.map((track) => track.id));
     setUserTracks((current) => {
       const updatedTracks = current.filter((track) => ids.has(track.id)).map((track) => ({ ...track, cover }));
-      if (updatedTracks.length) void saveTracks(updatedTracks);
+      if (updatedTracks.length) void saveTracks(updatedTracks, libraryScope);
       return current.map((track) => ids.has(track.id) ? { ...track, cover } : track);
     });
     setAlbumCoverTarget(null);
     notify(`${album.kind === "folder" ? "Обложка папки" : "Обложка альбома"} сохранена`);
-  }, [notify]);
+  }, [libraryScope, notify]);
 
   const removeTracksFromLibrary = useCallback((tracksToRemove: Track[], successMessage: string) => {
     const ids = new Set(tracksToRemove.map((track) => track.id));
@@ -482,14 +496,14 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     setUserPlaylists((current) => current.map((playlist) => {
       if (!playlist.trackIds.some((id) => ids.has(id))) return playlist;
       const updated = { ...playlist, trackIds: playlist.trackIds.filter((id) => !ids.has(id)), updatedAt: Date.now() };
-      void savePlaylist(updated);
+      void savePlaylist(updated, libraryScope);
       return updated;
     }));
     player.setQueue(player.queue.filter((id) => !ids.has(id)));
     setPlaylistTarget((current) => current && ids.has(current.id) ? null : current);
-    void Promise.all(tracksToRemove.map((track) => deleteTrack(track.id))).then(refreshStorage);
+    void Promise.all(tracksToRemove.map((track) => deleteTrack(track.id, libraryScope))).then(refreshStorage);
     notify(successMessage);
-  }, [notify, player, refreshStorage]);
+  }, [libraryScope, notify, player, refreshStorage]);
 
   const removeTrack = useCallback((track: Track) => {
     setDeleteTarget({ kind: "track", track });
@@ -523,18 +537,18 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     if (playlistDialog.mode === "rename" && playlistDialog.playlist) {
       const updated = { ...playlistDialog.playlist, name: cleanName, updatedAt: Date.now() };
       setUserPlaylists((current) => current.map((playlist) => playlist.id === updated.id ? updated : playlist));
-      void savePlaylist(updated);
+      void savePlaylist(updated, libraryScope);
       notify("Плейлист переименован");
     } else {
-      const playlist: Playlist = { id: newLocalId("playlist"), name: cleanName, trackIds: [], createdAt: Date.now(), updatedAt: Date.now() };
+      const playlist: Playlist = { id: newLocalId("playlist"), ownerId: libraryScope, name: cleanName, trackIds: [], createdAt: Date.now(), updatedAt: Date.now() };
       setUserPlaylists((current) => [playlist, ...current]);
       setSelectedPlaylistId(playlist.id);
       setView("playlists");
-      void savePlaylist(playlist);
+      void savePlaylist(playlist, libraryScope);
       notify("Плейлист создан");
     }
     setPlaylistDialog(null);
-  }, [notify, playlistDialog]);
+  }, [libraryScope, notify, playlistDialog]);
 
   const addTrackToPlaylist = useCallback((playlistId: string, track: Track) => {
     const existing = userPlaylists.find((playlist) => playlist.id === playlistId);
@@ -546,26 +560,27 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     }
     const updated = { ...existing, trackIds: [...existing.trackIds, track.id], updatedAt: Date.now() };
     setUserPlaylists((current) => current.map((playlist) => playlist.id === playlistId ? updated : playlist));
-    void savePlaylist(updated);
+    void savePlaylist(updated, libraryScope);
     setPlaylistTarget(null);
     notify(`Добавлено в «${updated.name}»`);
-  }, [notify, userPlaylists]);
+  }, [libraryScope, notify, userPlaylists]);
 
   const createPlaylistWithTrack = useCallback((name: string, track: Track) => {
     const cleanName = name.trim();
     if (!cleanName) return;
     const playlist: Playlist = {
       id: newLocalId("playlist"),
+      ownerId: libraryScope,
       name: cleanName,
       trackIds: [track.id],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
     setUserPlaylists((current) => [playlist, ...current]);
-    void savePlaylist(playlist);
+    void savePlaylist(playlist, libraryScope);
     setPlaylistTarget(null);
     notify(`Создан плейлист «${cleanName}»`);
-  }, [notify]);
+  }, [libraryScope, notify]);
 
   const movePlaylistTrack = useCallback((from: number, to: number) => {
     if (!selectedPlaylist) return;
@@ -575,8 +590,8 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     nextIds.splice(to, 0, moved);
     const updated = { ...selectedPlaylist, trackIds: nextIds, updatedAt: Date.now() };
     setUserPlaylists((current) => current.map((playlist) => playlist.id === updated.id ? updated : playlist));
-    void savePlaylist(updated);
-  }, [selectedPlaylist]);
+    void savePlaylist(updated, libraryScope);
+  }, [libraryScope, selectedPlaylist]);
 
   const removePlaylist = useCallback((playlist: Playlist) => {
     setDeleteTarget({ kind: "playlist", playlist });
@@ -594,11 +609,11 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     } else {
       setUserPlaylists((current) => current.filter((item) => item.id !== deleteTarget.playlist.id));
       setSelectedPlaylistId(null);
-      void deletePlaylistRecord(deleteTarget.playlist.id);
+      void deletePlaylistRecord(deleteTarget.playlist.id, libraryScope);
       notify("Плейлист удалён");
     }
     setDeleteTarget(null);
-  }, [deleteTarget, notify, removeTracksFromLibrary]);
+  }, [deleteTarget, libraryScope, notify, removeTracksFromLibrary]);
 
   const deleteDialogCopy = deleteTarget?.kind === "track"
     ? {
@@ -627,15 +642,15 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
   }, [notify, refreshStorage]);
 
   const resetLibrary = useCallback(async () => {
-    await resetLocalData();
+    await resetLocalData(libraryScope);
     setUserTracks([]);
     setUserPlaylists([]);
     player.setQueue([]);
     setSettingsState(defaultSettings);
     setShowResetConfirm(false);
     setShowSettings(false);
-    notify("Локальная медиатека очищена");
-  }, [notify, player]);
+    notify(sessionEmail ? "Медиатека аккаунта очищена" : "Гостевая медиатека очищена");
+  }, [libraryScope, notify, player, sessionEmail]);
 
   const appStyle = { "--accent": dynamicAccent } as React.CSSProperties;
   const currentTrack = player.currentTrack ?? tracks[0];
@@ -822,11 +837,23 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
       )}
       {importProgress && <ImportProgress progress={importProgress} />}
       {importReport && <ImportReport report={importReport} onClose={() => setImportReport(null)} />}
-      {showAuth && <AuthModal sessionEmail={sessionEmail} onSession={(email) => { setSessionEmailState(email); setShowAuth(false); }} onClose={() => setShowAuth(false)} />}
+      {showAuth && (
+        <AuthModal
+          sessionEmail={sessionEmail}
+          trackCount={userTracks.length}
+          onSession={(email) => {
+            setSessionEmailState(email);
+            setShowAuth(false);
+            window.location.reload();
+          }}
+          onClose={() => setShowAuth(false)}
+        />
+      )}
       {showSettings && (
         <SettingsModal
           settings={settings}
           storage={storageUsage}
+          libraryLabel={sessionEmail ? `аккаунта ${sessionEmail}` : "гостевого режима"}
           onUpdate={updateSettings}
           onPersist={() => void persistStorage()}
           onReset={() => { setShowSettings(false); setShowResetConfirm(true); }}
@@ -836,7 +863,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
       {showResetConfirm && (
         <ConfirmModal
           title="Очистить локальную медиатеку?"
-          description="Будут удалены импортированные треки, ваши плейлисты, очередь, история и настройки Auralis на этом устройстве."
+          description={`Будут удалены треки, плейлисты, очередь, история и настройки только ${sessionEmail ? `аккаунта ${sessionEmail}` : "гостевого режима"}. Данные других аккаунтов останутся.`}
           confirmLabel="Удалить данные"
           onConfirm={() => void resetLibrary()}
           onClose={() => setShowResetConfirm(false)}
@@ -951,11 +978,11 @@ function Sidebar({
       </div>
       <div className="sidebar-spacer" />
       <div className="storage-meter" aria-label={`${collectionLabel(trackCount, "локальный трек", "локальных трека", "локальных треков")}, ${formatBytes(totalBytes)}`}>
-        <div><HardDrives /><span>Локальная медиатека</span></div>
+        <div><HardDrives /><span>{sessionEmail ? "Медиатека аккаунта" : "Гостевая медиатека"}</span></div>
         <strong>{collectionLabel(trackCount, "трек", "трека", "треков")} · {formatBytes(totalBytes)}</strong>
         <i><span style={{ width: `${Math.min(100, trackCount / 2)}%` }} /></i>
       </div>
-      <button className="sidebar-utility" type="button" onClick={onAuth}><UserCircle /> <span>{sessionEmail ?? "Локальный профиль"}</span></button>
+      <button className="sidebar-utility" type="button" onClick={onAuth}><UserCircle /> <span>{sessionEmail ?? "Войти в аккаунт"}</span></button>
       <button className="sidebar-utility" type="button" onClick={onSettings}><GearSix /> <span>Настройки</span></button>
     </aside>
   );
@@ -980,13 +1007,14 @@ function Topbar({ search, setSearch, searchRef, importMenuOpen, setImportMenuOpe
         <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Треки, альбомы, исполнители..." aria-label="Поиск по медиатеке" />
         {search ? <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X /></button> : <kbd>⌘ K</kbd>}
       </label>
-      <button className="profile-chip" type="button" onClick={onAuth} aria-label="Открыть локальный профиль"><UserCircle weight={sessionEmail ? "fill" : "regular"} /><span>{sessionEmail ? sessionEmail.split("@")[0] : "Профиль"}</span></button>
+      <button className="profile-chip" type="button" onClick={onAuth} aria-label="Открыть аккаунт"><UserCircle weight={sessionEmail ? "fill" : "regular"} /><span>{sessionEmail ? sessionEmail.split("@")[0] : "Войти"}</span></button>
       <div className="import-menu-wrap">
         <button className="button button--primary import-button" type="button" onClick={() => setImportMenuOpen(!importMenuOpen)} aria-expanded={importMenuOpen}>
           <UploadSimple /> Импорт <CaretDown />
         </button>
         {importMenuOpen && (
           <div className="import-menu">
+            <div className="import-account-hint"><LockKey /><span>Только для {sessionEmail ?? "гостевой медиатеки"}</span></div>
             <button type="button" onClick={onFiles}><FileAudio /><span><strong>Выбрать файлы</strong><small>Аудио или видео с аудиодорожкой</small></span></button>
             <button type="button" onClick={onFolder}><FolderOpen /><span><strong>Выбрать папку</strong><small>Сохранить доступ, если браузер позволяет</small></span></button>
           </div>
@@ -1236,10 +1264,13 @@ function ImportReport({ report, onClose }: { report: ImportResult; onClose: () =
   return <Modal title="Импорт завершён" description="Auralis сохранил всё, что удалось корректно прочитать." onClose={onClose}><div className="report-grid"><div><CheckCircle weight="duotone" /><strong>{report.imported.length}</strong><span>Добавлено</span></div><div><ClockCounterClockwise weight="duotone" /><strong>{report.duplicates}</strong><span>Дубликаты</span></div><div><WarningCircle weight="duotone" /><strong>{report.unsupported + report.failed.length}</strong><span>Пропущено</span></div></div>{report.failed.length > 0 && <div className="error-list"><strong>Не удалось прочитать</strong>{report.failed.slice(0, 6).map((error) => <div key={error.name}><FileAudio /><span><b>{error.name}</b><small>{error.reason}</small></span></div>)}</div>}<button className="button button--primary button--full" type="button" onClick={onClose}>Готово</button></Modal>;
 }
 
-function AuthModal({ sessionEmail, onSession, onClose }: { sessionEmail?: string; onSession: (email?: string) => void; onClose: () => void }) {
+function AuthModal({ sessionEmail, trackCount, onSession, onClose }: { sessionEmail?: string; trackCount: number; onSession: (email?: string) => void; onClose: () => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [switching, setSwitching] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [moveGuestLibrary, setMoveGuestLibrary] = useState(!sessionEmail && trackCount > 0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -1248,16 +1279,20 @@ function AuthModal({ sessionEmail, onSession, onClose }: { sessionEmail?: string
     setError("");
     if (!email.includes("@")) return setError("Введите корректную почту");
     if (password.length < 6) return setError("Пароль должен содержать не менее 6 символов");
+    if (mode === "register" && password !== confirmPassword) return setError("Пароли не совпадают");
     setBusy(true);
     try {
       const normalized = email.trim().toLowerCase();
       const existing = await getUser(normalized);
       if (mode === "register") {
-        if (existing) throw new Error("Профиль с этой почтой уже существует на устройстве");
+        if (existing) throw new Error("Аккаунт с этой почтой уже существует на устройстве");
         const user = await createPasswordRecord(normalized, password);
         await saveUser(user);
+        if (!sessionEmail && moveGuestLibrary && trackCount > 0) {
+          await moveLibraryScope(GUEST_SCOPE, libraryScopeFor(normalized));
+        }
       } else {
-        if (!existing) throw new Error("Локальный профиль не найден");
+        if (!existing) throw new Error("Аккаунт не найден на этом устройстве");
         const hash = await hashPassword(password, existing.salt);
         if (hash !== existing.passwordHash) throw new Error("Неверный пароль");
       }
@@ -1270,16 +1305,55 @@ function AuthModal({ sessionEmail, onSession, onClose }: { sessionEmail?: string
     }
   };
 
-  if (sessionEmail) {
-    return <Modal title="Локальный профиль" description="Профиль помогает отделить настройки на этом устройстве. Облачной синхронизации нет." onClose={onClose}><div className="account-card"><UserCircle weight="duotone" /><div><strong>{sessionEmail}</strong><span>Активен на этом устройстве</span></div><CheckCircle weight="fill" /></div><button className="button button--full" type="button" onClick={async () => { await setSessionEmail(undefined); onSession(undefined); }}>Выйти из профиля</button></Modal>;
+  if (sessionEmail && !switching) {
+    return (
+      <Modal title="Аккаунт и медиатека" description="Музыка, плейлисты, очередь и история отделены от других аккаунтов в этом браузере." onClose={onClose}>
+        <div className="account-card">
+          <UserCircle weight="duotone" />
+          <div><strong>{sessionEmail}</strong><span>{collectionLabel(trackCount, "личный трек", "личных трека", "личных треков")}</span></div>
+          <CheckCircle weight="fill" />
+        </div>
+        <div className="account-scope-note"><LockKey /><span><strong>Личная медиатека активна</strong><small>Другие аккаунты не увидят эти файлы после выхода.</small></span></div>
+        <div className="account-actions">
+          <button className="button button--primary button--full" type="button" onClick={() => setSwitching(true)}><UsersThree /> Сменить аккаунт</button>
+          <button className="button button--full" type="button" onClick={async () => { await setSessionEmail(undefined); onSession(undefined); }}>Выйти в гостевой режим</button>
+        </div>
+      </Modal>
+    );
   }
 
-  return <Modal title={mode === "login" ? "Войти в локальный профиль" : "Создать локальный профиль"} description="Регистрация необязательна: медиатека работает и без неё." onClose={onClose}><div className="auth-tabs"><button type="button" className={mode === "login" ? "is-active" : ""} onClick={() => { setMode("login"); setError(""); }}>Вход</button><button type="button" className={mode === "register" ? "is-active" : ""} onClick={() => { setMode("register"); setError(""); }}>Регистрация</button></div><form className="form-stack" onSubmit={(event) => void submit(event)}><label><span>Почта</span><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" placeholder="you@example.com" /></label><label><span>Пароль</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === "login" ? "current-password" : "new-password"} placeholder="Не менее 6 символов" /></label>{error && <p className="form-error"><WarningCircle /> {error}</p>}<button className="button button--primary button--full" type="submit" disabled={busy}><LockKey /> {busy ? "Проверяем..." : mode === "login" ? "Войти" : "Создать профиль"}</button></form><p className="local-note"><CloudSlash /> Почта и хеш пароля хранятся только в IndexedDB этого браузера.</p></Modal>;
+  return (
+    <Modal
+      title={mode === "login" ? "Войти в аккаунт" : "Создать аккаунт"}
+      description="У каждого аккаунта своя музыка, обложки, тексты, плейлисты и история на этом устройстве."
+      onClose={onClose}
+    >
+      {sessionEmail && <button className="account-back" type="button" onClick={() => setSwitching(false)}><ArrowLeft /> Вернуться к {sessionEmail}</button>}
+      <div className="auth-tabs">
+        <button type="button" className={mode === "login" ? "is-active" : ""} onClick={() => { setMode("login"); setError(""); }}>Вход</button>
+        <button type="button" className={mode === "register" ? "is-active" : ""} onClick={() => { setMode("register"); setError(""); }}>Регистрация</button>
+      </div>
+      <form className="form-stack" onSubmit={(event) => void submit(event)}>
+        <label><span>Почта</span><input autoFocus required type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" placeholder="you@example.com" /></label>
+        <label><span>Пароль</span><input required minLength={6} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === "login" ? "current-password" : "new-password"} placeholder="Не менее 6 символов" /></label>
+        {mode === "register" && <label><span>Повторите пароль</span><input required minLength={6} type="password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} autoComplete="new-password" placeholder="Ещё раз пароль" /></label>}
+        {mode === "register" && !sessionEmail && trackCount > 0 && (
+          <label className="auth-option">
+            <input type="checkbox" checked={moveGuestLibrary} onChange={(event) => setMoveGuestLibrary(event.target.checked)} />
+            <span><strong>Перенести гостевую медиатеку</strong><small>{collectionLabel(trackCount, "трек станет личным", "трека станут личными", "треков станут личными")} для нового аккаунта.</small></span>
+          </label>
+        )}
+        {error && <p className="form-error"><WarningCircle /> {error}</p>}
+        <button className="button button--primary button--full" type="submit" disabled={busy}><LockKey /> {busy ? "Проверяем..." : mode === "login" ? "Войти" : "Создать аккаунт"}</button>
+      </form>
+      <p className="local-note"><CloudSlash /> Почта и хеш пароля хранятся в IndexedDB. Музыка не отправляется на сервер, поэтому аккаунт действует только в этом браузере.</p>
+    </Modal>
+  );
 }
 
-function SettingsModal({ settings, storage, onUpdate, onPersist, onReset, onClose }: { settings: AppSettings; storage: { usage: number; quota: number; persistent: boolean }; onUpdate: (settings: AppSettings) => void; onPersist: () => void; onReset: () => void; onClose: () => void }) {
+function SettingsModal({ settings, storage, libraryLabel, onUpdate, onPersist, onReset, onClose }: { settings: AppSettings; storage: { usage: number; quota: number; persistent: boolean }; libraryLabel: string; onUpdate: (settings: AppSettings) => void; onPersist: () => void; onReset: () => void; onClose: () => void }) {
   const ratio = storage.quota ? storage.usage / storage.quota * 100 : 0;
-  return <Modal title="Настройки" description="Все параметры применяются только на этом устройстве." onClose={onClose}><div className="settings-list"><label className="settings-row"><span><Waveform /><i><strong>Уменьшить анимацию</strong><small>Меньше движения и плавных переходов</small></i></span><input type="checkbox" checked={settings.reduceMotion} onChange={(event) => onUpdate({ ...settings, reduceMotion: event.target.checked })} /></label><div className="storage-card"><div><span><HardDrives /><strong>Хранилище браузера</strong></span><b>{formatBytes(storage.usage)} / {formatBytes(storage.quota)}</b></div><i><span style={{ width: `${Math.min(100, ratio)}%` }} /></i><p>{storage.persistent ? <><Check /> Хранилище закреплено браузером</> : "Браузер может очистить данные при нехватке места"}</p><button className="button" type="button" onClick={onPersist} disabled={storage.persistent}>{storage.persistent ? "Уже закреплено" : "Защитить хранилище"}</button></div><button className="button button--danger button--full" type="button" onClick={onReset}><Trash /> Очистить локальную медиатеку</button></div></Modal>;
+  return <Modal title="Настройки" description={`Параметры и очистка относятся только к медиатеке ${libraryLabel}.`} onClose={onClose}><div className="settings-list"><label className="settings-row"><span><Waveform /><i><strong>Уменьшить анимацию</strong><small>Меньше движения и плавных переходов</small></i></span><input type="checkbox" checked={settings.reduceMotion} onChange={(event) => onUpdate({ ...settings, reduceMotion: event.target.checked })} /></label><div className="storage-card"><div><span><HardDrives /><strong>Хранилище браузера</strong></span><b>{formatBytes(storage.usage)} / {formatBytes(storage.quota)}</b></div><i><span style={{ width: `${Math.min(100, ratio)}%` }} /></i><p>{storage.persistent ? <><Check /> Хранилище закреплено браузером</> : "Браузер может очистить данные при нехватке места"}</p><button className="button" type="button" onClick={onPersist} disabled={storage.persistent}>{storage.persistent ? "Уже закреплено" : "Защитить хранилище"}</button></div><button className="button button--danger button--full" type="button" onClick={onReset}><Trash /> Очистить эту медиатеку</button></div></Modal>;
 }
 
 function ConfirmModal({ title, description, confirmLabel, onConfirm, onClose }: { title: string; description: string; confirmLabel: string; onConfirm: () => void; onClose: () => void }) {

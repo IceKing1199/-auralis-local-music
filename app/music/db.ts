@@ -1,5 +1,5 @@
 import { openDB, type DBSchema } from "idb";
-import type { AppSettings, LocalUser, PlayerSnapshot, Playlist, Track } from "./types";
+import type { AppSettings, LibraryScope, LocalUser, PlayerSnapshot, Playlist, Track } from "./types";
 
 interface AuralisDB extends DBSchema {
   tracks: {
@@ -36,50 +36,139 @@ async function getDb() {
   return dbPromise;
 }
 
-export async function loadTracks() {
-  return (await getDb()).getAll("tracks");
+export const GUEST_SCOPE = "guest";
+
+export function libraryScopeFor(email?: string): LibraryScope {
+  return email ? `account:${email.trim().toLowerCase()}` : GUEST_SCOPE;
 }
 
-export async function saveTracks(tracks: Track[]) {
+export function scopedTrackId(scope: LibraryScope, fingerprint: string) {
+  return `track:${encodeURIComponent(scope)}:${fingerprint}`;
+}
+
+function scopedKey(key: "player" | "settings", scope: LibraryScope) {
+  return `${key}:${scope}`;
+}
+
+export async function migrateLegacyLibrary(scope: LibraryScope) {
+  const db = await getDb();
+  const [tracks, playlists, legacyPlayer, currentPlayer, legacySettings, currentSettings] = await Promise.all([
+    db.getAll("tracks"),
+    db.getAll("playlists"),
+    db.get("kv", "player") as Promise<PlayerSnapshot | undefined>,
+    db.get("kv", scopedKey("player", scope)) as Promise<PlayerSnapshot | undefined>,
+    db.get("kv", "settings") as Promise<AppSettings | undefined>,
+    db.get("kv", scopedKey("settings", scope)) as Promise<AppSettings | undefined>,
+  ]);
+
+  const unownedTracks = tracks.filter((track) => !track.ownerId);
+  const unownedPlaylists = playlists.filter((playlist) => !playlist.ownerId);
+  if (unownedTracks.length || unownedPlaylists.length) {
+    const tx = db.transaction(["tracks", "playlists"], "readwrite");
+    await Promise.all([
+      ...unownedTracks.map((track) => tx.objectStore("tracks").put({
+        ...track,
+        ownerId: scope,
+        fingerprint: track.fingerprint ?? track.id,
+      })),
+      ...unownedPlaylists.map((playlist) => tx.objectStore("playlists").put({ ...playlist, ownerId: scope })),
+      tx.done,
+    ]);
+  }
+
+  const kvTx = db.transaction("kv", "readwrite");
+  await Promise.all([
+    legacyPlayer && !currentPlayer ? kvTx.store.put(legacyPlayer, scopedKey("player", scope)) : Promise.resolve(),
+    legacySettings && !currentSettings ? kvTx.store.put(legacySettings, scopedKey("settings", scope)) : Promise.resolve(),
+    legacyPlayer ? kvTx.store.delete("player") : Promise.resolve(),
+    legacySettings ? kvTx.store.delete("settings") : Promise.resolve(),
+    kvTx.done,
+  ]);
+}
+
+export async function moveLibraryScope(from: LibraryScope, to: LibraryScope) {
+  if (from === to) return;
+  const db = await getDb();
+  const [tracks, playlists, fromPlayer, toPlayer, fromSettings, toSettings] = await Promise.all([
+    db.getAll("tracks"),
+    db.getAll("playlists"),
+    db.get("kv", scopedKey("player", from)) as Promise<PlayerSnapshot | undefined>,
+    db.get("kv", scopedKey("player", to)) as Promise<PlayerSnapshot | undefined>,
+    db.get("kv", scopedKey("settings", from)) as Promise<AppSettings | undefined>,
+    db.get("kv", scopedKey("settings", to)) as Promise<AppSettings | undefined>,
+  ]);
+  const sourceTracks = tracks.filter((track) => track.ownerId === from);
+  const sourcePlaylists = playlists.filter((playlist) => playlist.ownerId === from);
+  const libraryTx = db.transaction(["tracks", "playlists"], "readwrite");
+  await Promise.all([
+    ...sourceTracks.map((track) => libraryTx.objectStore("tracks").put({ ...track, ownerId: to })),
+    ...sourcePlaylists.map((playlist) => libraryTx.objectStore("playlists").put({ ...playlist, ownerId: to })),
+    libraryTx.done,
+  ]);
+  const kvTx = db.transaction("kv", "readwrite");
+  await Promise.all([
+    fromPlayer && !toPlayer ? kvTx.store.put(fromPlayer, scopedKey("player", to)) : Promise.resolve(),
+    fromSettings && !toSettings ? kvTx.store.put(fromSettings, scopedKey("settings", to)) : Promise.resolve(),
+    kvTx.store.delete(scopedKey("player", from)),
+    kvTx.store.delete(scopedKey("settings", from)),
+    kvTx.done,
+  ]);
+}
+
+export async function loadTracks(scope: LibraryScope) {
+  return (await getDb()).getAll("tracks").then((tracks) => tracks.filter((track) => track.ownerId === scope));
+}
+
+export async function saveTracks(tracks: Track[], scope: LibraryScope) {
   const db = await getDb();
   const tx = db.transaction("tracks", "readwrite");
-  await Promise.all([...tracks.map((track) => tx.store.put(track)), tx.done]);
+  await Promise.all([...tracks.map((track) => tx.store.put({ ...track, ownerId: scope })), tx.done]);
 }
 
-export async function deleteTrack(id: string) {
-  return (await getDb()).delete("tracks", id);
+export async function deleteTrack(id: string, scope: LibraryScope) {
+  const db = await getDb();
+  const track = await db.get("tracks", id);
+  if (track?.ownerId === scope) await db.delete("tracks", id);
 }
 
-export async function clearUserTracks() {
-  return (await getDb()).clear("tracks");
+export async function clearUserTracks(scope: LibraryScope) {
+  const db = await getDb();
+  const tracks = await db.getAll("tracks");
+  const tx = db.transaction("tracks", "readwrite");
+  await Promise.all([
+    ...tracks.filter((track) => track.ownerId === scope).map((track) => tx.store.delete(track.id)),
+    tx.done,
+  ]);
 }
 
-export async function loadPlaylists() {
-  return (await getDb()).getAll("playlists");
+export async function loadPlaylists(scope: LibraryScope) {
+  return (await getDb()).getAll("playlists").then((playlists) => playlists.filter((playlist) => playlist.ownerId === scope));
 }
 
-export async function savePlaylist(playlist: Playlist) {
-  return (await getDb()).put("playlists", playlist);
+export async function savePlaylist(playlist: Playlist, scope: LibraryScope) {
+  return (await getDb()).put("playlists", { ...playlist, ownerId: scope });
 }
 
-export async function deletePlaylistRecord(id: string) {
-  return (await getDb()).delete("playlists", id);
+export async function deletePlaylistRecord(id: string, scope: LibraryScope) {
+  const db = await getDb();
+  const playlist = await db.get("playlists", id);
+  if (playlist?.ownerId === scope) await db.delete("playlists", id);
 }
 
-export async function loadPlayerSnapshot() {
-  return (await getDb()).get("kv", "player") as Promise<PlayerSnapshot | undefined>;
+export async function loadPlayerSnapshot(scope: LibraryScope) {
+  return (await getDb()).get("kv", scopedKey("player", scope)) as Promise<PlayerSnapshot | undefined>;
 }
 
-export async function savePlayerSnapshot(snapshot: PlayerSnapshot) {
-  return (await getDb()).put("kv", snapshot, "player");
+export async function savePlayerSnapshot(snapshot: PlayerSnapshot, scope: LibraryScope) {
+  return (await getDb()).put("kv", snapshot, scopedKey("player", scope));
 }
 
-export async function loadSettings() {
-  return (await getDb()).get("kv", "settings") as Promise<AppSettings | undefined>;
+export async function loadSettings(scope: LibraryScope) {
+  return (await getDb()).get("kv", scopedKey("settings", scope)) as Promise<AppSettings | undefined>;
 }
 
-export async function saveSettings(settings: AppSettings) {
-  return (await getDb()).put("kv", settings, "settings");
+export async function saveSettings(settings: AppSettings, scope: LibraryScope) {
+  return (await getDb()).put("kv", settings, scopedKey("settings", scope));
 }
 
 export async function getSessionEmail() {
@@ -100,13 +189,15 @@ export async function saveUser(user: LocalUser) {
   return (await getDb()).put("users", user);
 }
 
-export async function resetLocalData() {
+export async function resetLocalData(scope: LibraryScope) {
   const db = await getDb();
+  const [tracks, playlists] = await Promise.all([db.getAll("tracks"), db.getAll("playlists")]);
   const tx = db.transaction(["tracks", "playlists", "kv"], "readwrite");
   await Promise.all([
-    tx.objectStore("tracks").clear(),
-    tx.objectStore("playlists").clear(),
-    tx.objectStore("kv").clear(),
+    ...tracks.filter((track) => track.ownerId === scope).map((track) => tx.objectStore("tracks").delete(track.id)),
+    ...playlists.filter((playlist) => playlist.ownerId === scope).map((playlist) => tx.objectStore("playlists").delete(playlist.id)),
+    tx.objectStore("kv").delete(scopedKey("player", scope)),
+    tx.objectStore("kv").delete(scopedKey("settings", scope)),
     tx.done,
   ]);
 }

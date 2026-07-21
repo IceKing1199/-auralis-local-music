@@ -16,8 +16,12 @@ export interface LyricLine {
 
 export type LyricsMode = "lrc" | "auto";
 
+export type LibraryScope = string;
+
 export interface Track {
   id: string;
+  ownerId: LibraryScope;
+  fingerprint?: string;
   title: string;
   artist: string;
   album: string;
@@ -44,6 +48,7 @@ export interface Track {
 
 export interface Playlist {
   id: string;
+  ownerId: LibraryScope;
   name: string;
   trackIds: string[];
   createdAt: number;
