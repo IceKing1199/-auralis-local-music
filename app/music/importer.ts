@@ -198,9 +198,14 @@ export async function importMediaFiles(
         try {
           const fingerprint = await digestId(file);
           if (existingFingerprints.has(fingerprint)) return { file, kind: "duplicate" as const };
-          const track = await parseTrack(file, fingerprint, scope, handles?.get(file));
           existingFingerprints.add(fingerprint);
-          return { file, kind: "track" as const, track };
+          try {
+            const track = await parseTrack(file, fingerprint, scope, handles?.get(file));
+            return { file, kind: "track" as const, track };
+          } catch (error) {
+            existingFingerprints.delete(fingerprint);
+            throw error;
+          }
         } catch (error) {
           return {
             file,
