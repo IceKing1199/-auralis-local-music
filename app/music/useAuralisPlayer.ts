@@ -15,7 +15,6 @@ interface PlayerOptions {
 }
 
 async function resolveTrackSource(track: Track) {
-  if (track.source === "demo" && track.src) return { src: track.src };
   if (track.source === "blob" && track.audioBlob) {
     return { src: URL.createObjectURL(track.audioBlob), revoke: true };
   }
@@ -108,7 +107,21 @@ export function useAuralisPlayer({
   useEffect(() => {
     const audio = audioRef.current;
     const sourceTrack = tracksRef.current.find((track) => track.id === effectiveCurrentTrackId);
-    if (!audio || !sourceTrack) return;
+    if (!audio) return;
+    if (!sourceTrack) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+      pendingPlayRef.current = false;
+      playedTrackRef.current = null;
+      setIsPlaying(false);
+      setIsLoading(false);
+      setCurrentTime(0);
+      setDuration(0);
+      return;
+    }
     let cancelled = false;
     setIsLoading(true);
     setDuration(sourceTrack.duration || 0);

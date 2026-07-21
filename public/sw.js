@@ -1,19 +1,11 @@
-const CACHE_NAME = "auralis-shell-v2";
+const CACHE_NAME = "auralis-shell-v3";
 const appUrl = (path) => new URL(path, self.registration.scope).toString();
 const APP_SHELL = appUrl("./");
 const CORE_ASSETS = [
   "./",
   "manifest.webmanifest",
   "icons/icon-192.png",
-  "icons/icon-512.png",
-  "art/horizon.png",
-  "art/night-lights.png",
-  "art/sands.png",
-  "art/moon-pier.png",
-  "audio/horizon.mp3",
-  "audio/night-lights.mp3",
-  "audio/sands.mp3",
-  "audio/moon-pier.mp3"
+  "icons/icon-512.png"
 ].map(appUrl);
 
 self.addEventListener("install", (event) => {

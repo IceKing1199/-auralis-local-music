@@ -19,8 +19,7 @@ export interface Track {
   duration: number;
   cover?: string;
   accent: string;
-  source: "demo" | "blob" | "handle";
-  src?: string;
+  source: "blob" | "handle";
   audioBlob?: Blob;
   fileHandle?: unknown;
   fileName?: string;
@@ -39,7 +38,6 @@ export interface Playlist {
   trackIds: string[];
   createdAt: number;
   updatedAt: number;
-  demo?: boolean;
 }
 
 export interface PlayerSnapshot {
@@ -53,7 +51,6 @@ export interface PlayerSnapshot {
 }
 
 export interface AppSettings {
-  hideDemo: boolean;
   reduceMotion: boolean;
 }
 

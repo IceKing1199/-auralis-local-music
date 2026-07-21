@@ -105,8 +105,14 @@ export function TrackList({
               <button className="icon-button" type="button" onClick={() => onAddToPlaylist(track)} aria-label="Добавить в плейлист">
                 <MusicNotesPlus />
               </button>
-              {onDelete && track.source !== "demo" && (
-                <button className="icon-button icon-button--danger" type="button" onClick={() => onDelete(track)} aria-label="Удалить из медиатеки">
+              {onDelete && (
+                <button
+                  className="icon-button icon-button--danger"
+                  type="button"
+                  onClick={() => onDelete(track)}
+                  aria-label={`Удалить ${track.title} из медиатеки`}
+                  title="Удалить из медиатеки"
+                >
                   <Trash />
                 </button>
               )}
