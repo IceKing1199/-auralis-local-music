@@ -254,7 +254,15 @@ export function useAuralisPlayer({
       artist: currentTrack.artist,
       album: currentTrack.album,
       artwork: currentTrack.cover
-        ? [{ src: currentTrack.cover, sizes: "512x512", type: currentTrack.cover.startsWith("data:image/png") ? "image/png" : "image/jpeg" }]
+        ? [{
+            src: currentTrack.cover,
+            sizes: "512x512",
+            type: currentTrack.cover.startsWith("data:image/png")
+              ? "image/png"
+              : currentTrack.cover.startsWith("data:image/webp")
+                ? "image/webp"
+                : "image/jpeg",
+          }]
         : [],
     });
   }, [currentTrack]);

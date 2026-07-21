@@ -29,6 +29,7 @@ interface JsMediaTagsApi {
 
 export interface ReadableFileHandle {
   kind?: "file";
+  name?: string;
   getFile(): Promise<File>;
   queryPermission?(options: { mode: "read" }): Promise<PermissionState>;
   requestPermission?(options: { mode: "read" }): Promise<PermissionState>;
@@ -36,6 +37,7 @@ export interface ReadableFileHandle {
 
 export interface ReadableDirectoryHandle {
   kind?: "directory";
+  name?: string;
   values(): AsyncIterableIterator<ReadableFileHandle | ReadableDirectoryHandle>;
 }
 
@@ -55,6 +57,11 @@ function extensionOf(file: File) {
 
 function stripExtension(name: string) {
   return name.replace(/\.[^.]+$/, "");
+}
+
+function folderNameOf(file: File) {
+  const parts = file.webkitRelativePath.split("/").filter(Boolean);
+  return parts.length > 1 ? parts.at(-2) : undefined;
 }
 
 function canBrowserAttempt(file: File) {
@@ -144,7 +151,7 @@ async function parseTrack(file: File, fileHandle?: unknown): Promise<Track> {
   const trackNumber = tags.track ? String(tags.track).split("/")[0] : "";
   const title = String(tags.title || stripExtension(file.name)).trim();
   const artist = String(tags.artist || tags.albumartist || "Неизвестный исполнитель").trim();
-  const album = String(tags.album || "Без альбома").trim();
+  const album = String(tags.album || folderNameOf(file) || "Без альбома").trim();
   const year = Number.parseInt(String(tags.year || ""), 10);
   const paletteIndex = Number.parseInt(id.slice(-2), 16) % accentPalette.length;
 
@@ -217,19 +224,23 @@ export async function collectDirectoryFiles(directoryHandle: ReadableDirectoryHa
   const files: File[] = [];
   const handles = new Map<File, unknown>();
 
-  async function walk(handle: ReadableDirectoryHandle) {
+  async function walk(handle: ReadableDirectoryHandle, path: string) {
     for await (const entry of handle.values()) {
       if (entry.kind === "file") {
-        const file = await (entry as ReadableFileHandle).getFile();
+        const original = await (entry as ReadableFileHandle).getFile();
+        const relativePath = [path, original.name].filter(Boolean).join("/");
+        const file = new File([original], original.name, { type: original.type, lastModified: original.lastModified });
+        Object.defineProperty(file, "webkitRelativePath", { configurable: true, value: relativePath });
         files.push(file);
         handles.set(file, entry);
       } else if (entry.kind === "directory") {
-        await walk(entry as ReadableDirectoryHandle);
+        const directory = entry as ReadableDirectoryHandle;
+        await walk(directory, [path, directory.name].filter(Boolean).join("/"));
       }
     }
   }
 
-  await walk(directoryHandle);
+  await walk(directoryHandle, directoryHandle.name ?? "");
   return { files, handles };
 }
 

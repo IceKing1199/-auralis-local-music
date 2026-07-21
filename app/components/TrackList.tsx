@@ -6,6 +6,7 @@ import {
   ListPlus,
   MusicNotesPlus,
   Pause,
+  PencilSimple,
   Play,
   Trash,
 } from "@phosphor-icons/react";
@@ -20,6 +21,7 @@ interface TrackListProps {
   contextIds?: string[];
   onToggleFavorite: (id: string) => void;
   onAddToPlaylist: (track: Track) => void;
+  onEdit?: (track: Track) => void;
   onDelete?: (track: Track) => void;
   onMove?: (from: number, to: number) => void;
   emptyTitle?: string;
@@ -32,6 +34,7 @@ export function TrackList({
   contextIds = tracks.map((track) => track.id),
   onToggleFavorite,
   onAddToPlaylist,
+  onEdit,
   onDelete,
   onMove,
   emptyTitle = "Здесь пока пусто",
@@ -105,6 +108,11 @@ export function TrackList({
               <button className="icon-button" type="button" onClick={() => onAddToPlaylist(track)} aria-label="Добавить в плейлист">
                 <MusicNotesPlus />
               </button>
+              {onEdit && (
+                <button className="icon-button track-edit-button" type="button" onClick={() => onEdit(track)} aria-label={`Изменить обложку и текст песни ${track.title}`} title="Обложка и текст">
+                  <PencilSimple />
+                </button>
+              )}
               {onDelete && (
                 <button
                   className="icon-button icon-button--danger"

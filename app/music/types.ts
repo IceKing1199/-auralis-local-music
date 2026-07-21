@@ -9,6 +9,13 @@ export type LibraryView =
 
 export type RepeatMode = "off" | "track" | "queue";
 
+export interface LyricLine {
+  time: number;
+  text: string;
+}
+
+export type LyricsMode = "lrc" | "auto";
+
 export interface Track {
   id: string;
   title: string;
@@ -29,6 +36,9 @@ export interface Track {
   lastPlayed?: number;
   playCount: number;
   favorite: boolean;
+  lyrics?: LyricLine[];
+  lyricsText?: string;
+  lyricsMode?: LyricsMode;
   error?: string;
 }
 

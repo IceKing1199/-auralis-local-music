@@ -1,66 +1,63 @@
-# Auralis design QA
+# Design QA — custom covers and karaoke lyrics
 
-- source visual truth path: `/workspace/scratch/e9ef03dba968/generated_images/exec-1354226c-c03c-4e3b-a2ea-99d08a9153c7.png`
-- supporting user reference: `/workspace/scratch/e9ef03dba968/upload/0706A70F-B2A0-4D4A-AF0A-E5CD29B87249.png`
-- implementation screenshot path: `/home/oai/share/auralis-desktop-1784576041043.jpg`
-- responsive screenshot path: `/home/oai/share/auralis-mobile-320-final-1784576655695.jpg`
-- focused now-playing screenshot path: `/home/oai/share/auralis-now-playing-320-1784576676070.jpg`
-- viewport: desktop 1363 × 936; responsive checks at 390 × 844 and 320 × 844
-- state: clean local library, demo content enabled, home route, dark theme, player paused at the first demo track
+## Source visual truth
+
+- `/workspace/scratch/e9ef03dba968/upload/230EEA60-7F9A-4D9D-B46E-05CAF657CE4C.png`
+- `/workspace/scratch/e9ef03dba968/upload/758CF5EF-25BA-463F-A7EB-5865758F6649.png`
+- `/workspace/scratch/e9ef03dba968/upload/7610C829-4BA3-41E5-A1A6-C628E1673623.png`
+
+The source screenshots were opened at original resolution. They establish the intended mobile states: cover-led expanded player, a bold lyrics preview card, and a full-screen karaoke view with large stacked lyric lines and playback controls near the bottom.
+
+## Implementation evidence
+
+- Agent preview: started successfully for the current checkout.
+- Browser-rendered screenshot path: unavailable.
+- Intended comparison viewport: 390 × 844 CSS pixels, dark theme.
+- Intended state: one imported local track with a custom cover, timed LRC lines, expanded player open, then karaoke open.
+
+The cloud browser connection timed out while refreshing its tabs even though the agent preview itself remained healthy. Under the Product Design browser-choice rules, no alternate browser renderer or synthetic screenshot was substituted.
 
 ## Full-view comparison evidence
 
-The source concept and browser-rendered desktop implementation were opened together in one comparison input. The implementation preserves the intended three-region composition, persistent bottom player, large ambient now-playing card, right queue, restrained graphite surfaces, iris/coral artwork palette, fine borders, and compact typography. The concept contains a framed mobile device beside a wider desktop canvas, while the implementation screenshot is the standalone responsive product at a smaller desktop viewport; the comparison was therefore normalized to the desktop content region rather than the outer concept canvas.
+Blocked: there is no browser-rendered implementation capture to place in the same comparison input as the source screenshots. Source-only inspection and code review are not treated as visual comparison evidence.
 
-The source concept and final browser-rendered mobile implementation were also opened together in one post-fix comparison input. The 320 px implementation retains the brand, import action, onboarding, current-track card, horizontally scrollable covers, mini-player, and five-item bottom navigation without horizontal page overflow.
+## Focused-region comparison evidence
 
-## Focused comparison evidence
+Blocked for the same reason. The regions that still require browser comparison are:
 
-Focused checks covered the mobile header, onboarding card, current-track card, fixed mini-player, bottom navigation, and expanded now-playing screen. These details were large enough in their dedicated browser captures to verify padding, truncation, icon sizing, album-art crop, control alignment, and safe persistent-control placement. No additional crop was needed.
+1. square cover crop and cover-to-background color relationship;
+2. lyrics preview card hierarchy and line opacity;
+3. karaoke line size, active/past/upcoming contrast, and bottom-control safe-area spacing;
+4. 320 px modal layout for artwork and LRC/TXT editing.
 
-## Required fidelity surfaces
+## Interaction checks
 
-- Fonts and typography: Geist uses the same restrained neo-grotesk character as the concept. Display headings, compact labels, weights, line heights, letter spacing, ellipsis behavior, and mobile scale remain legible down to 320 px.
-- Spacing and layout rhythm: sidebar, content, queue, hero, card grids, and player share consistent 8–16 px internal rhythm, soft radii, thin borders, and low elevation. Persistent controls remain visible at all tested widths.
-- Colors and visual tokens: near-black graphite, cool neutral text, image-derived accent tint, muted violet/coral glow, semantic danger, and focus tokens are internally consistent and meet the intended premium dark direction.
-- Image quality and asset fidelity: all visible covers are generated raster assets with appropriate square crops and no stretching, halos, placeholder boxes, handcrafted SVG imagery, or CSS-drawn album art. Interface icons come from Phosphor.
-- Copy and content: Auralis naming is original; Russian labels are concise and consistent. Demo content is explicitly marked and kept separate from imported files.
+- Static production build: passed.
+- Vinext production build and artifact validation: passed.
+- ESLint: passed.
+- Rendered HTML smoke test: passed.
+- Browser interaction proof: blocked by the cloud browser connection.
+- Browser console error check: blocked by the cloud browser connection.
 
 ## Findings
 
-No actionable P0, P1, or P2 findings remain.
-
-Accepted differences:
-
-- The source concept uses a combined desktop-and-phone presentation and sample account name; the product uses a standalone responsive canvas and neutral greeting when no local profile exists.
-- At 1363 × 936, playlists begin below the captured desktop fold because the implementation includes the requested first-run import surface; this is intentional product content, not layout overflow.
+- P1 — Browser-rendered visual fidelity and interaction behavior could not be confirmed against the supplied mobile references.
+- No additional P0/P1/P2 visual claims are made without rendered evidence.
 
 ## Comparison history
 
-1. Initial desktop comparison: no P0/P1/P2 differences found. Browser capture showed correct composition, image quality, density, player persistence, and queue proportions.
-2. Initial mobile comparison: `[P2]` the Auralis wordmark was hidden below 520 px, weakening brand identification relative to the source concept.
-   - Fix: kept the wordmark visible, tightened the mobile brand gap, and reduced its size to 14 px.
-   - Post-fix evidence: `/home/oai/share/auralis-mobile-320-final-1784576655695.jpg`; browser metrics reported `clientWidth: 320`, `scrollWidth: 320`, and topbar `clientWidth: 320`, `scrollWidth: 320`.
-3. Post-fix mobile comparison: no remaining P0/P1/P2 findings. Expanded now-playing evidence confirmed the 320 px modal layout and controls.
+- Initial comparison: blocked before the first implementation capture. No visual fixes were made in response to a browser comparison because that comparison could not run.
 
-## Primary interactions tested
+## Implementation checklist
 
-- navigation across tracks and playlists
-- library search and sorting
-- create playlist and persistence after reload
-- local WAV import through the file chooser
-- duplicate import prevention
-- local Blob playback from IndexedDB
-- restored local library after reload
-- play/pause and continuous player state
-- keyboard focus shortcut (`Ctrl+K`)
-- custom destructive-data confirmation
-- mobile mini-player and expanded now-playing screen
+1. Capture the expanded player at 390 × 844 with a custom cover and timed lyrics.
+2. Capture the karaoke state at the same viewport and playback time.
+3. Compare each capture together with the matching source screenshot.
+4. Check the cover editor and album/folder cover editor at 320 px.
+5. Confirm no relevant console errors during import, save, playback, seek, and karaoke transitions.
 
-## Console and build checks
+## Follow-up polish
 
-- Browser console: no application-origin errors; only unrelated cloud-browser extension metadata errors were present.
-- ESLint: passed with zero errors and zero warnings.
-- Production Sites build: passed and produced a validated ESM Worker and hosting manifest.
+- Revisit line-size and bottom-safe-area tuning only after the same-state mobile capture is available.
 
-final result: passed
+final result: blocked
