@@ -1,0 +1,1073 @@
+"use client";
+
+import {
+  ArrowLeft,
+  CaretDown,
+  Check,
+  CheckCircle,
+  ClockCounterClockwise,
+  CloudSlash,
+  FileAudio,
+  FolderOpen,
+  GearSix,
+  HardDrives,
+  Heart,
+  House,
+  ListBullets,
+  LockKey,
+  MagnifyingGlass,
+  MusicNotes,
+  Pause,
+  PencilSimple,
+  Play,
+  Playlist as PlaylistIcon,
+  Plus,
+  ShieldCheck,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  SlidersHorizontal,
+  Trash,
+  UploadSimple,
+  UserCircle,
+  UsersThree,
+  VinylRecord,
+  WarningCircle,
+  Waveform,
+  X,
+} from "@phosphor-icons/react";
+import type { FormEvent, ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createPasswordRecord,
+  deletePlaylistRecord,
+  deleteTrack,
+  getSessionEmail,
+  getUser,
+  hashPassword,
+  loadPlayerSnapshot,
+  loadPlaylists,
+  loadSettings,
+  loadTracks,
+  resetLocalData,
+  savePlaylist,
+  saveSettings,
+  saveTracks,
+  saveUser,
+  setSessionEmail,
+} from "../music/db";
+import { demoPlaylists, demoTracks } from "../music/demo";
+import { collectDirectoryFiles, formatBytes, formatDuration, importAudioFiles } from "../music/importer";
+import type { ReadableDirectoryHandle, ReadableFileHandle } from "../music/importer";
+import type { AppSettings, ImportResult, LibraryView, PlayerSnapshot, Playlist, Track } from "../music/types";
+import { useAuralisPlayer } from "../music/useAuralisPlayer";
+import { Artwork } from "./Artwork";
+import { PlayerBar } from "./PlayerBar";
+import { QueuePanel } from "./QueuePanel";
+import { TrackList } from "./TrackList";
+
+const defaultSettings: AppSettings = { hideDemo: false, reduceMotion: false };
+
+interface InitialData {
+  tracks: Track[];
+  playlists: Playlist[];
+  snapshot?: PlayerSnapshot;
+  settings: AppSettings;
+  sessionEmail?: string;
+}
+
+interface PickerWindow extends Window {
+  showOpenFilePicker?: (options: unknown) => Promise<ReadableFileHandle[]>;
+  showDirectoryPicker?: (options: unknown) => Promise<ReadableDirectoryHandle>;
+}
+
+const folderInputAttributes: Record<string, string> = { webkitdirectory: "" };
+
+function getGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 6) return "Доброй ночи";
+  if (hour < 12) return "Доброе утро";
+  if (hour < 18) return "Добрый день";
+  return "Добрый вечер";
+}
+
+function normalizeSearch(value: string) {
+  return value.trim().toLocaleLowerCase("ru-RU");
+}
+
+function newLocalId(prefix: string) {
+  const randomPart = typeof crypto !== "undefined" && crypto.getRandomValues
+    ? Array.from(crypto.getRandomValues(new Uint8Array(10))).map((value) => value.toString(16).padStart(2, "0")).join("")
+    : Math.random().toString(36).slice(2);
+  return `${prefix}:${Date.now().toString(36)}-${randomPart}`;
+}
+
+function trackMatches(track: Track, search: string) {
+  if (!search) return true;
+  return [track.title, track.artist, track.album, track.genre, track.year]
+    .join(" ")
+    .toLocaleLowerCase("ru-RU")
+    .includes(search);
+}
+
+function collectionLabel(count: number, one: string, few: string, many: string) {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} ${one}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} ${few}`;
+  return `${count} ${many}`;
+}
+
+async function colorFromArtwork(src?: string) {
+  if (!src) return undefined;
+  return new Promise<string | undefined>((resolve) => {
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 24;
+        canvas.height = 24;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        if (!context) return resolve(undefined);
+        context.drawImage(image, 0, 0, 24, 24);
+        const pixels = context.getImageData(0, 0, 24, 24).data;
+        let red = 0;
+        let green = 0;
+        let blue = 0;
+        let weight = 0;
+        for (let index = 0; index < pixels.length; index += 16) {
+          const r = pixels[index];
+          const g = pixels[index + 1];
+          const b = pixels[index + 2];
+          const brightness = (r + g + b) / 3;
+          const saturation = Math.max(r, g, b) - Math.min(r, g, b);
+          if (brightness < 26 || brightness > 235) continue;
+          const sampleWeight = 1 + saturation / 80;
+          red += r * sampleWeight;
+          green += g * sampleWeight;
+          blue += b * sampleWeight;
+          weight += sampleWeight;
+        }
+        if (!weight) return resolve(undefined);
+        const lift = (value: number) => Math.round(Math.max(86, Math.min(226, value / weight)));
+        resolve(`rgb(${lift(red)}, ${lift(green)}, ${lift(blue)})`);
+      } catch {
+        resolve(undefined);
+      }
+    };
+    image.onerror = () => resolve(undefined);
+    image.src = src;
+  });
+}
+
+export default function AuralisApp() {
+  const [initialData, setInitialData] = useState<InitialData | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([loadTracks(), loadPlaylists(), loadPlayerSnapshot(), loadSettings(), getSessionEmail()])
+      .then(([tracks, playlists, snapshot, settings, sessionEmail]) => {
+        if (active) setInitialData({ tracks, playlists, snapshot, settings: settings ?? defaultSettings, sessionEmail });
+      })
+      .catch(() => active && setLoadError("Локальное хранилище недоступно. Проверьте настройки приватности браузера."));
+    if ("serviceWorker" in navigator) {
+      void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => undefined);
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (loadError) {
+    return (
+      <main className="fatal-state">
+        <WarningCircle weight="duotone" />
+        <h1>Auralis не может открыть медиатеку</h1>
+        <p>{loadError}</p>
+        <button className="button button--primary" type="button" onClick={() => location.reload()}>Попробовать снова</button>
+      </main>
+    );
+  }
+
+  if (!initialData) {
+    return (
+      <main className="app-loader" aria-label="Загрузка Auralis">
+        <Waveform weight="duotone" />
+        <span>Auralis</span>
+        <i />
+      </main>
+    );
+  }
+
+  return <LoadedAuralis initial={initialData} />;
+}
+
+function LoadedAuralis({ initial }: { initial: InitialData }) {
+  const [userTracks, setUserTracks] = useState(initial.tracks);
+  const [demoLibrary, setDemoLibrary] = useState(demoTracks);
+  const [userPlaylists, setUserPlaylists] = useState(initial.playlists);
+  const [settings, setSettingsState] = useState(initial.settings);
+  const [sessionEmail, setSessionEmailState] = useState(initial.sessionEmail);
+  const [view, setView] = useState<LibraryView>("home");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("added-desc");
+  const [genre, setGenre] = useState("all");
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [importReport, setImportReport] = useState<ImportResult | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [showAuth, setShowAuth] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [showNowPlaying, setShowNowPlaying] = useState(false);
+  const [showQueueDrawer, setShowQueueDrawer] = useState(false);
+  const [playlistDialog, setPlaylistDialog] = useState<{ mode: "create" | "rename"; playlist?: Playlist } | null>(null);
+  const [playlistTarget, setPlaylistTarget] = useState<Track | null>(null);
+  const [dynamicAccent, setDynamicAccent] = useState("#9b72ff");
+  const [storageUsage, setStorageUsage] = useState({ usage: 0, quota: 0, persistent: false });
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  const tracks = useMemo(
+    () => settings.hideDemo ? userTracks : [...demoLibrary, ...userTracks],
+    [demoLibrary, settings.hideDemo, userTracks],
+  );
+  const playlists = useMemo(
+    () => settings.hideDemo ? userPlaylists : [...demoPlaylists, ...userPlaylists],
+    [settings.hideDemo, userPlaylists],
+  );
+
+  const persistSnapshot = useCallback((snapshot: PlayerSnapshot) => {
+    void import("../music/db").then(({ savePlayerSnapshot }) => savePlayerSnapshot(snapshot));
+  }, []);
+
+  const markPlayed = useCallback((trackId: string) => {
+    const timestamp = Date.now();
+    if (trackId.startsWith("demo:")) {
+      setDemoLibrary((current) => current.map((track) => track.id === trackId
+        ? { ...track, lastPlayed: timestamp, playCount: track.playCount + 1 }
+        : track));
+      return;
+    }
+    setUserTracks((current) => {
+      const updated = current.map((track) => track.id === trackId
+        ? { ...track, lastPlayed: timestamp, playCount: track.playCount + 1 }
+        : track);
+      const changed = updated.find((track) => track.id === trackId);
+      if (changed) void saveTracks([changed]);
+      return updated;
+    });
+  }, []);
+
+  const player = useAuralisPlayer({
+    tracks,
+    audioRef,
+    initialSnapshot: initial.snapshot,
+    onSnapshot: persistSnapshot,
+    onTrackPlayed: markPlayed,
+    onError: notify,
+  });
+
+  useEffect(() => {
+    let active = true;
+    void colorFromArtwork(player.currentTrack?.cover).then((color) => {
+      if (active) setDynamicAccent(color ?? player.currentTrack?.accent ?? "#9b72ff");
+    });
+    return () => {
+      active = false;
+    };
+  }, [player.currentTrack?.cover, player.currentTrack?.accent]);
+
+  const refreshStorage = useCallback(async () => {
+    const estimate = await navigator.storage?.estimate?.();
+    const persistent = await navigator.storage?.persisted?.();
+    setStorageUsage({ usage: estimate?.usage ?? 0, quota: estimate?.quota ?? 0, persistent: Boolean(persistent) });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([navigator.storage?.estimate?.(), navigator.storage?.persisted?.()]).then(([estimate, persistent]) => {
+      if (active) setStorageUsage({ usage: estimate?.usage ?? 0, quota: estimate?.quota ?? 0, persistent: Boolean(persistent) });
+    });
+    return () => {
+      active = false;
+    };
+  }, [userTracks.length]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select") || target?.isContentEditable) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchRef.current?.focus();
+      } else if (event.code === "Space") {
+        event.preventDefault();
+        player.togglePlay();
+      } else if (event.key === "ArrowRight") {
+        player.seek(player.currentTime + 10);
+      } else if (event.key === "ArrowLeft") {
+        player.seek(player.currentTime - 10);
+      } else if (event.key.toLowerCase() === "m") {
+        player.toggleMute();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [player]);
+
+  useEffect(() => {
+    document.documentElement.dataset.reduceMotion = settings.reduceMotion ? "true" : "false";
+  }, [settings.reduceMotion]);
+
+  const updateSettings = useCallback((next: AppSettings) => {
+    setSettingsState(next);
+    void saveSettings(next);
+  }, []);
+
+  const processFiles = useCallback(async (files: File[], handles?: Map<File, unknown>) => {
+    if (!files.length) return;
+    setImportMenuOpen(false);
+    setImportProgress({ done: 0, total: files.length });
+    const existing = new Set(userTracks.map((track) => track.id));
+    try {
+      const result = await importAudioFiles(files, existing, handles, (done, total) => setImportProgress({ done, total }));
+      if (result.imported.length) {
+        await saveTracks(result.imported);
+        setUserTracks((current) => [...result.imported, ...current]);
+        notify(collectionLabel(result.imported.length, "трек добавлен", "трека добавлено", "треков добавлено"));
+      }
+      if (result.failed.length || result.unsupported || result.duplicates) setImportReport(result);
+      if (!result.imported.length && !result.failed.length && result.duplicates) notify("Эти треки уже есть в медиатеке");
+    } catch {
+      notify("Импорт не завершён. Попробуйте выбрать файлы снова.");
+    } finally {
+      setImportProgress(null);
+      void refreshStorage();
+    }
+  }, [notify, refreshStorage, userTracks]);
+
+  const pickFiles = useCallback(async () => {
+    try {
+      if ("showOpenFilePicker" in window) {
+        const picker = window as PickerWindow;
+        const handles = await picker.showOpenFilePicker!({
+          multiple: true,
+          types: [{ description: "Аудиофайлы", accept: { "audio/*": [".mp3", ".wav", ".aac", ".m4a", ".ogg", ".oga", ".flac"] } }],
+        });
+        const files = await Promise.all(handles.map((handle) => handle.getFile()));
+        const map = new Map<File, unknown>();
+        files.forEach((file, index) => map.set(file, handles[index]));
+        await processFiles(files, map);
+      } else {
+        fileInputRef.current?.click();
+      }
+    } catch (error) {
+      if ((error as DOMException)?.name !== "AbortError") notify("Не удалось открыть файловый диалог");
+    }
+  }, [notify, processFiles]);
+
+  const pickFolder = useCallback(async () => {
+    try {
+      if ("showDirectoryPicker" in window) {
+        const directory = await (window as PickerWindow).showDirectoryPicker!({ mode: "read" });
+        const collected = await collectDirectoryFiles(directory);
+        await processFiles(collected.files, collected.handles);
+      } else {
+        folderInputRef.current?.click();
+      }
+    } catch (error) {
+      if ((error as DOMException)?.name !== "AbortError") notify("Доступ к папке не получен");
+    }
+  }, [notify, processFiles]);
+
+  const toggleFavorite = useCallback((trackId: string) => {
+    if (trackId.startsWith("demo:")) {
+      setDemoLibrary((current) => current.map((track) => track.id === trackId ? { ...track, favorite: !track.favorite } : track));
+      return;
+    }
+    setUserTracks((current) => {
+      const updated = current.map((track) => track.id === trackId ? { ...track, favorite: !track.favorite } : track);
+      const changed = updated.find((track) => track.id === trackId);
+      if (changed) void saveTracks([changed]);
+      return updated;
+    });
+  }, []);
+
+  const removeTrack = useCallback((track: Track) => {
+    if (!confirm(`Удалить «${track.title}» из локальной медиатеки?`)) return;
+    setUserTracks((current) => current.filter((item) => item.id !== track.id));
+    setUserPlaylists((current) => current.map((playlist) => {
+      if (!playlist.trackIds.includes(track.id)) return playlist;
+      const updated = { ...playlist, trackIds: playlist.trackIds.filter((id) => id !== track.id), updatedAt: Date.now() };
+      void savePlaylist(updated);
+      return updated;
+    }));
+    player.removeFromQueue(track.id);
+    void deleteTrack(track.id);
+    notify("Трек удалён из медиатеки");
+  }, [notify, player]);
+
+  const filteredTracks = useMemo(() => {
+    const query = normalizeSearch(search);
+    const candidates = tracks.filter((track) => trackMatches(track, query) && (genre === "all" || track.genre === genre));
+    return [...candidates].sort((a, b) => {
+      if (sort === "title") return a.title.localeCompare(b.title, "ru");
+      if (sort === "artist") return a.artist.localeCompare(b.artist, "ru");
+      if (sort === "album") return a.album.localeCompare(b.album, "ru");
+      if (sort === "duration") return b.duration - a.duration;
+      return b.addedAt - a.addedAt;
+    });
+  }, [genre, search, sort, tracks]);
+
+  const genres = useMemo(() => Array.from(new Set(tracks.map((track) => track.genre))).sort(), [tracks]);
+  const recentTracks = useMemo(() => [...tracks].filter((track) => track.lastPlayed).sort((a, b) => (b.lastPlayed ?? 0) - (a.lastPlayed ?? 0)), [tracks]);
+  const selectedPlaylist = playlists.find((playlist) => playlist.id === selectedPlaylistId);
+  const selectedPlaylistTracks = selectedPlaylist?.trackIds.map((id) => tracks.find((track) => track.id === id)).filter(Boolean) as Track[] | undefined;
+  const totalBytes = userTracks.reduce((sum, track) => sum + (track.fileSize ?? track.audioBlob?.size ?? 0), 0);
+
+  const createOrRenamePlaylist = useCallback((name: string) => {
+    const cleanName = name.trim();
+    if (!cleanName || !playlistDialog) return;
+    if (playlistDialog.mode === "rename" && playlistDialog.playlist) {
+      const updated = { ...playlistDialog.playlist, name: cleanName, updatedAt: Date.now() };
+      setUserPlaylists((current) => current.map((playlist) => playlist.id === updated.id ? updated : playlist));
+      void savePlaylist(updated);
+      notify("Плейлист переименован");
+    } else {
+      const playlist: Playlist = { id: newLocalId("playlist"), name: cleanName, trackIds: [], createdAt: Date.now(), updatedAt: Date.now() };
+      setUserPlaylists((current) => [playlist, ...current]);
+      setSelectedPlaylistId(playlist.id);
+      setView("playlists");
+      void savePlaylist(playlist);
+      notify("Плейлист создан");
+    }
+    setPlaylistDialog(null);
+  }, [notify, playlistDialog]);
+
+  const addTrackToPlaylist = useCallback((playlistId: string, track: Track) => {
+    const existing = userPlaylists.find((playlist) => playlist.id === playlistId);
+    if (!existing) return;
+    if (existing.trackIds.includes(track.id)) {
+      notify("Трек уже есть в этом плейлисте");
+      setPlaylistTarget(null);
+      return;
+    }
+    const updated = { ...existing, trackIds: [...existing.trackIds, track.id], updatedAt: Date.now() };
+    setUserPlaylists((current) => current.map((playlist) => playlist.id === playlistId ? updated : playlist));
+    void savePlaylist(updated);
+    setPlaylistTarget(null);
+    notify(`Добавлено в «${updated.name}»`);
+  }, [notify, userPlaylists]);
+
+  const createPlaylistWithTrack = useCallback((name: string, track: Track) => {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    const playlist: Playlist = {
+      id: newLocalId("playlist"),
+      name: cleanName,
+      trackIds: [track.id],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    setUserPlaylists((current) => [playlist, ...current]);
+    void savePlaylist(playlist);
+    setPlaylistTarget(null);
+    notify(`Создан плейлист «${cleanName}»`);
+  }, [notify]);
+
+  const movePlaylistTrack = useCallback((from: number, to: number) => {
+    if (!selectedPlaylist || selectedPlaylist.demo) return;
+    const nextIds = [...selectedPlaylist.trackIds];
+    const [moved] = nextIds.splice(from, 1);
+    if (!moved) return;
+    nextIds.splice(to, 0, moved);
+    const updated = { ...selectedPlaylist, trackIds: nextIds, updatedAt: Date.now() };
+    setUserPlaylists((current) => current.map((playlist) => playlist.id === updated.id ? updated : playlist));
+    void savePlaylist(updated);
+  }, [selectedPlaylist]);
+
+  const removePlaylist = useCallback((playlist: Playlist) => {
+    if (playlist.demo || !confirm(`Удалить плейлист «${playlist.name}»?`)) return;
+    setUserPlaylists((current) => current.filter((item) => item.id !== playlist.id));
+    setSelectedPlaylistId(null);
+    void deletePlaylistRecord(playlist.id);
+    notify("Плейлист удалён");
+  }, [notify]);
+
+  const persistStorage = useCallback(async () => {
+    const granted = await navigator.storage?.persist?.();
+    await refreshStorage();
+    notify(granted ? "Браузер закрепил локальное хранилище" : "Браузер оставил стандартный режим хранения");
+  }, [notify, refreshStorage]);
+
+  const resetLibrary = useCallback(async () => {
+    await resetLocalData();
+    setUserTracks([]);
+    setUserPlaylists([]);
+    player.setQueue(settings.hideDemo ? [] : demoTracks.map((track) => track.id));
+    setSettingsState(defaultSettings);
+    setShowResetConfirm(false);
+    setShowSettings(false);
+    notify("Локальная медиатека очищена");
+  }, [notify, player, settings.hideDemo]);
+
+  const appStyle = { "--accent": dynamicAccent } as React.CSSProperties;
+  const currentTrack = player.currentTrack ?? tracks[0];
+
+  const setLibraryView = (next: LibraryView) => {
+    setView(next);
+    if (next !== "playlists") setSelectedPlaylistId(null);
+  };
+
+  return (
+    <div
+      className={`auralis-app ${dragActive ? "is-dragging" : ""}`}
+      style={appStyle}
+      onDragEnter={(event) => {
+        event.preventDefault();
+        setDragActive(true);
+      }}
+      onDragOver={(event) => event.preventDefault()}
+      onDragLeave={(event) => {
+        if (event.currentTarget === event.target) setDragActive(false);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragActive(false);
+        void processFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      <audio ref={audioRef} className="visually-hidden" preload="metadata" />
+      <input ref={fileInputRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" multiple accept="audio/*,.flac,.m4a,.aac,.ogg,.oga" onChange={(event) => void processFiles(Array.from(event.currentTarget.files ?? []))} />
+      <input ref={folderInputRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" multiple accept="audio/*,.flac,.m4a,.aac,.ogg,.oga" {...folderInputAttributes} onChange={(event) => void processFiles(Array.from(event.currentTarget.files ?? []))} />
+
+      <Sidebar
+        view={view}
+        setView={setLibraryView}
+        onFiles={() => void pickFiles()}
+        onFolder={() => void pickFolder()}
+        onSettings={() => setShowSettings(true)}
+        onAuth={() => setShowAuth(true)}
+        sessionEmail={sessionEmail}
+        trackCount={userTracks.length}
+        totalBytes={totalBytes}
+      />
+
+      <div className="main-shell">
+        <Topbar
+          search={search}
+          setSearch={setSearch}
+          searchRef={searchRef}
+          importMenuOpen={importMenuOpen}
+          setImportMenuOpen={setImportMenuOpen}
+          onFiles={() => void pickFiles()}
+          onFolder={() => void pickFolder()}
+          onAuth={() => setShowAuth(true)}
+          sessionEmail={sessionEmail}
+        />
+
+        <main className="content" id="main-content">
+          {view === "home" && (
+            <HomeView
+              tracks={tracks}
+              userTrackCount={userTracks.length}
+              playlists={playlists}
+              player={player}
+              onFiles={() => void pickFiles()}
+              onFolder={() => void pickFolder()}
+              onView={setLibraryView}
+              onSelectPlaylist={(id) => {
+                setSelectedPlaylistId(id);
+                setView("playlists");
+              }}
+              onToggleFavorite={toggleFavorite}
+            />
+          )}
+          {view === "tracks" && (
+            <LibraryTracksView
+              tracks={filteredTracks}
+              allTracks={tracks}
+              player={player}
+              search={search}
+              sort={sort}
+              setSort={setSort}
+              genre={genre}
+              setGenre={setGenre}
+              genres={genres}
+              onToggleFavorite={toggleFavorite}
+              onAddToPlaylist={setPlaylistTarget}
+              onDelete={removeTrack}
+              onImport={() => void pickFiles()}
+            />
+          )}
+          {view === "albums" && (
+            <AlbumsView tracks={tracks.filter((track) => trackMatches(track, normalizeSearch(search)))} player={player} />
+          )}
+          {view === "artists" && (
+            <ArtistsView tracks={tracks.filter((track) => trackMatches(track, normalizeSearch(search)))} player={player} />
+          )}
+          {view === "playlists" && (
+            <PlaylistsView
+              playlists={playlists}
+              tracks={tracks}
+              selected={selectedPlaylist}
+              selectedTracks={selectedPlaylistTracks ?? []}
+              player={player}
+              onSelect={setSelectedPlaylistId}
+              onBack={() => setSelectedPlaylistId(null)}
+              onCreate={() => setPlaylistDialog({ mode: "create" })}
+              onRename={(playlist) => setPlaylistDialog({ mode: "rename", playlist })}
+              onDelete={removePlaylist}
+              onMove={movePlaylistTrack}
+              onToggleFavorite={toggleFavorite}
+              onAddToPlaylist={setPlaylistTarget}
+            />
+          )}
+          {view === "favorites" && (
+            <SimpleTrackView
+              title="Любимые"
+              description="Треки, к которым хочется возвращаться."
+              tracks={filteredTracks.filter((track) => track.favorite)}
+              player={player}
+              onToggleFavorite={toggleFavorite}
+              onAddToPlaylist={setPlaylistTarget}
+              onDelete={removeTrack}
+              emptyTitle="Любимых треков пока нет"
+              emptyText="Нажмите на сердце рядом с любым треком."
+            />
+          )}
+          {view === "recent" && (
+            <SimpleTrackView
+              title="Недавно прослушанные"
+              description="История остаётся только на этом устройстве."
+              tracks={recentTracks.filter((track) => trackMatches(track, normalizeSearch(search)))}
+              player={player}
+              onToggleFavorite={toggleFavorite}
+              onAddToPlaylist={setPlaylistTarget}
+              onDelete={removeTrack}
+              emptyTitle="История пока пуста"
+              emptyText="Воспроизведите трек — он появится здесь."
+            />
+          )}
+        </main>
+      </div>
+
+      <QueuePanel player={player} tracks={tracks} />
+      <PlayerBar player={player} onToggleFavorite={toggleFavorite} onExpand={() => setShowNowPlaying(true)} onShowQueue={() => setShowQueueDrawer(true)} />
+      <MobileNav view={view} setView={setLibraryView} onSettings={() => setShowSettings(true)} />
+
+      {dragActive && (
+        <div className="drop-zone" aria-live="polite">
+          <UploadSimple weight="duotone" />
+          <strong>Отпустите файлы, чтобы добавить их</strong>
+          <span>MP3, WAV, AAC/M4A, OGG и FLAC</span>
+        </div>
+      )}
+      {importProgress && <ImportProgress progress={importProgress} />}
+      {importReport && <ImportReport report={importReport} onClose={() => setImportReport(null)} />}
+      {showAuth && <AuthModal sessionEmail={sessionEmail} onSession={(email) => { setSessionEmailState(email); setShowAuth(false); }} onClose={() => setShowAuth(false)} />}
+      {showSettings && (
+        <SettingsModal
+          settings={settings}
+          storage={storageUsage}
+          onUpdate={updateSettings}
+          onPersist={() => void persistStorage()}
+          onReset={() => { setShowSettings(false); setShowResetConfirm(true); }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+      {showResetConfirm && (
+        <ConfirmModal
+          title="Очистить локальную медиатеку?"
+          description="Будут удалены импортированные треки, ваши плейлисты, очередь, история и настройки Auralis на этом устройстве."
+          confirmLabel="Удалить данные"
+          onConfirm={() => void resetLibrary()}
+          onClose={() => setShowResetConfirm(false)}
+        />
+      )}
+      {playlistDialog && <PlaylistNameModal dialog={playlistDialog} onSubmit={createOrRenamePlaylist} onClose={() => setPlaylistDialog(null)} />}
+      {playlistTarget && (
+        <AddToPlaylistModal
+          track={playlistTarget}
+          playlists={userPlaylists}
+          onAdd={addTrackToPlaylist}
+          onCreate={createPlaylistWithTrack}
+          onClose={() => setPlaylistTarget(null)}
+        />
+      )}
+      {showNowPlaying && currentTrack && (
+        <NowPlayingModal player={player} track={currentTrack} onClose={() => setShowNowPlaying(false)} onQueue={() => { setShowNowPlaying(false); setShowQueueDrawer(true); }} onToggleFavorite={toggleFavorite} />
+      )}
+      {showQueueDrawer && <QueuePanel player={player} tracks={tracks} mobile onClose={() => setShowQueueDrawer(false)} />}
+      {toast && <div className="toast" role="status"><CheckCircle weight="fill" />{toast}</div>}
+    </div>
+  );
+}
+
+function Sidebar({
+  view,
+  setView,
+  onFiles,
+  onFolder,
+  onSettings,
+  onAuth,
+  sessionEmail,
+  trackCount,
+  totalBytes,
+}: {
+  view: LibraryView;
+  setView: (view: LibraryView) => void;
+  onFiles: () => void;
+  onFolder: () => void;
+  onSettings: () => void;
+  onAuth: () => void;
+  sessionEmail?: string;
+  trackCount: number;
+  totalBytes: number;
+}) {
+  const nav: Array<{ view: LibraryView; label: string; icon: ReactNode }> = [
+    { view: "home", label: "Главная", icon: <House /> },
+    { view: "tracks", label: "Треки", icon: <MusicNotes /> },
+    { view: "albums", label: "Альбомы", icon: <VinylRecord /> },
+    { view: "artists", label: "Исполнители", icon: <UsersThree /> },
+    { view: "playlists", label: "Плейлисты", icon: <PlaylistIcon /> },
+    { view: "favorites", label: "Любимые", icon: <Heart /> },
+    { view: "recent", label: "Недавние", icon: <ClockCounterClockwise /> },
+  ];
+
+  return (
+    <aside className="sidebar">
+      <button className="brand" type="button" onClick={() => setView("home")} aria-label="Auralis — на главную">
+        <span className="brand-mark"><Waveform weight="duotone" /></span>
+        <span>Auralis</span>
+      </button>
+      <nav className="sidebar-nav" aria-label="Основная навигация">
+        {nav.map((item) => (
+          <button key={item.view} className={view === item.view ? "is-active" : ""} type="button" onClick={() => setView(item.view)} aria-current={view === item.view ? "page" : undefined}>
+            {item.icon}<span>{item.label}</span>
+          </button>
+        ))}
+      </nav>
+      <div className="sidebar-section">
+        <span>Моя музыка</span>
+        <button type="button" onClick={onFiles}><FileAudio /><span>Импорт файлов</span></button>
+        <button type="button" onClick={onFolder}><FolderOpen /><span>Импорт папки</span></button>
+      </div>
+      <div className="sidebar-spacer" />
+      <div className="storage-meter" aria-label={`${collectionLabel(trackCount, "локальный трек", "локальных трека", "локальных треков")}, ${formatBytes(totalBytes)}`}>
+        <div><HardDrives /><span>Локальная медиатека</span></div>
+        <strong>{collectionLabel(trackCount, "трек", "трека", "треков")} · {formatBytes(totalBytes)}</strong>
+        <i><span style={{ width: `${Math.min(100, trackCount / 2)}%` }} /></i>
+      </div>
+      <button className="sidebar-utility" type="button" onClick={onAuth}><UserCircle /> <span>{sessionEmail ?? "Локальный профиль"}</span></button>
+      <button className="sidebar-utility" type="button" onClick={onSettings}><GearSix /> <span>Настройки</span></button>
+    </aside>
+  );
+}
+
+function Topbar({ search, setSearch, searchRef, importMenuOpen, setImportMenuOpen, onFiles, onFolder, onAuth, sessionEmail }: {
+  search: string;
+  setSearch: (value: string) => void;
+  searchRef: React.RefObject<HTMLInputElement | null>;
+  importMenuOpen: boolean;
+  setImportMenuOpen: (value: boolean) => void;
+  onFiles: () => void;
+  onFolder: () => void;
+  onAuth: () => void;
+  sessionEmail?: string;
+}) {
+  return (
+    <header className="topbar">
+      <button className="mobile-brand" type="button" aria-label="Auralis"><Waveform weight="duotone" /><span>Auralis</span></button>
+      <label className="search-field">
+        <MagnifyingGlass aria-hidden="true" />
+        <input ref={searchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Треки, альбомы, исполнители..." aria-label="Поиск по медиатеке" />
+        {search ? <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X /></button> : <kbd>⌘ K</kbd>}
+      </label>
+      <button className="profile-chip" type="button" onClick={onAuth} aria-label="Открыть локальный профиль"><UserCircle weight={sessionEmail ? "fill" : "regular"} /><span>{sessionEmail ? sessionEmail.split("@")[0] : "Профиль"}</span></button>
+      <div className="import-menu-wrap">
+        <button className="button button--primary import-button" type="button" onClick={() => setImportMenuOpen(!importMenuOpen)} aria-expanded={importMenuOpen}>
+          <UploadSimple /> Импорт <CaretDown />
+        </button>
+        {importMenuOpen && (
+          <div className="import-menu">
+            <button type="button" onClick={onFiles}><FileAudio /><span><strong>Выбрать файлы</strong><small>Отдельные аудиотреки</small></span></button>
+            <button type="button" onClick={onFolder}><FolderOpen /><span><strong>Выбрать папку</strong><small>Сохранить доступ, если браузер позволяет</small></span></button>
+          </div>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function HomeView({ tracks, userTrackCount, playlists, player, onFiles, onFolder, onView, onSelectPlaylist, onToggleFavorite }: {
+  tracks: Track[];
+  userTrackCount: number;
+  playlists: Playlist[];
+  player: ReturnType<typeof useAuralisPlayer>;
+  onFiles: () => void;
+  onFolder: () => void;
+  onView: (view: LibraryView) => void;
+  onSelectPlaylist: (id: string) => void;
+  onToggleFavorite: (id: string) => void;
+}) {
+  const current = player.currentTrack ?? tracks[0];
+  const recent = [...tracks].sort((a, b) => b.addedAt - a.addedAt).slice(0, 6);
+  return (
+    <div className="home-view">
+      <header className="page-intro">
+        <div><h1>{getGreeting()}</h1><p>Рады снова видеть вас в вашей музыке.</p></div>
+        {userTrackCount === 0 && <span className="demo-badge"><ShieldCheck /> Деморежим · ваша музыка отдельно</span>}
+      </header>
+      {userTrackCount === 0 && (
+        <section className="onboarding-strip">
+          <div className="onboarding-icon"><UploadSimple weight="duotone" /></div>
+          <div><strong>Начните с вашей медиатеки</strong><p>Файлы остаются на устройстве. Auralis считывает теги и обложки локально.</p></div>
+          <div className="onboarding-actions"><button className="button button--primary" type="button" onClick={onFiles}>Выбрать треки</button><button className="button" type="button" onClick={onFolder}>Открыть папку</button></div>
+        </section>
+      )}
+      {current && (
+        <section className="continue-section">
+          <div className="section-heading"><h2>Продолжить прослушивание</h2></div>
+          <div className="hero-player">
+            <div className="hero-ambient" style={{ backgroundImage: current.cover ? `url(${current.cover})` : undefined }} />
+            <Artwork src={current.cover} alt={current.album} className="hero-cover" />
+            <div className="hero-copy">
+              <span className="hero-kicker">Сейчас играет</span>
+              <h3>{current.title}</h3>
+              <p>{current.artist}</p>
+              <small>{current.album}{current.year ? ` · ${current.year}` : ""}</small>
+              <div className="hero-progress">
+                <input className="range" type="range" min="0" max={Math.max(1, player.duration)} value={Math.min(player.currentTime, player.duration || 0)} step="0.1" onChange={(event) => player.seek(Number(event.currentTarget.value))} aria-label="Позиция воспроизведения" style={{ "--range-progress": `${player.duration ? player.currentTime / player.duration * 100 : 0}%` } as React.CSSProperties} />
+                <span><i>{formatDuration(player.currentTime)}</i><i>{formatDuration(player.duration)}</i></span>
+              </div>
+              <div className="hero-controls">
+                <button className={`icon-button ${player.shuffle ? "is-active" : ""}`} type="button" onClick={() => player.setShuffle(!player.shuffle)} aria-label="Перемешать"><Shuffle /></button>
+                <button className="icon-button" type="button" onClick={player.previous} aria-label="Предыдущий"><SkipBack weight="fill" /></button>
+                <button className="play-button" type="button" onClick={player.togglePlay} aria-label={player.isPlaying ? "Пауза" : "Воспроизвести"}>{player.isPlaying ? <Pause weight="fill" /> : <Play weight="fill" />}</button>
+                <button className="icon-button" type="button" onClick={player.next} aria-label="Следующий"><SkipForward weight="fill" /></button>
+                <button className={`icon-button ${current.favorite ? "is-active" : ""}`} type="button" onClick={() => onToggleFavorite(current.id)} aria-label="Любимый трек"><Heart weight={current.favorite ? "fill" : "regular"} /></button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+      <section>
+        <div className="section-heading"><h2>Недавно добавлено</h2><button className="text-button" type="button" onClick={() => onView("tracks")}>Показать все</button></div>
+        <div className="album-rail">
+          {recent.map((track) => <AlbumTile key={track.id} track={track} onPlay={() => player.playTrack(track.id, recent.map((item) => item.id))} />)}
+        </div>
+      </section>
+      <section>
+        <div className="section-heading"><h2>Мои плейлисты</h2><button className="text-button" type="button" onClick={() => onView("playlists")}>Показать все</button></div>
+        <div className="playlist-rail">
+          {playlists.slice(0, 4).map((playlist) => <PlaylistTile key={playlist.id} playlist={playlist} tracks={tracks} onClick={() => onSelectPlaylist(playlist.id)} />)}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function LibraryTracksView({ tracks, allTracks, player, search, sort, setSort, genre, setGenre, genres, onToggleFavorite, onAddToPlaylist, onDelete, onImport }: {
+  tracks: Track[];
+  allTracks: Track[];
+  player: ReturnType<typeof useAuralisPlayer>;
+  search: string;
+  sort: string;
+  setSort: (value: string) => void;
+  genre: string;
+  setGenre: (value: string) => void;
+  genres: string[];
+  onToggleFavorite: (id: string) => void;
+  onAddToPlaylist: (track: Track) => void;
+  onDelete: (track: Track) => void;
+  onImport: () => void;
+}) {
+  return (
+    <div>
+      <header className="page-heading"><div><span className="eyebrow">Медиатека</span><h1>Все треки</h1><p>{collectionLabel(tracks.length, "трек", "трека", "треков")}{search ? ` по запросу «${search}»` : ""}</p></div><button className="button button--primary" type="button" onClick={onImport}><Plus /> Добавить музыку</button></header>
+      <div className="filter-bar">
+        <label><SlidersHorizontal /><span className="visually-hidden">Сортировка</span><select value={sort} onChange={(event) => setSort(event.target.value)}><option value="added-desc">Сначала новые</option><option value="title">По названию</option><option value="artist">По исполнителю</option><option value="album">По альбому</option><option value="duration">По длительности</option></select></label>
+        <label><VinylRecord /><span className="visually-hidden">Жанр</span><select value={genre} onChange={(event) => setGenre(event.target.value)}><option value="all">Все жанры</option>{genres.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+      </div>
+      <TrackList tracks={tracks} player={player} contextIds={allTracks.map((track) => track.id)} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist} onDelete={onDelete} />
+    </div>
+  );
+}
+
+function AlbumsView({ tracks, player }: { tracks: Track[]; player: ReturnType<typeof useAuralisPlayer> }) {
+  const albums = Array.from(tracks.reduce((map, track) => {
+    const key = `${track.album}:::${track.artist}`;
+    const current = map.get(key) ?? { name: track.album, artist: track.artist, cover: track.cover, tracks: [] as Track[] };
+    current.tracks.push(track);
+    map.set(key, current);
+    return map;
+  }, new Map<string, { name: string; artist: string; cover?: string; tracks: Track[] }>()).values());
+  return (
+    <div><header className="page-heading"><div><span className="eyebrow">Коллекция</span><h1>Альбомы</h1><p>{collectionLabel(albums.length, "альбом", "альбома", "альбомов")}</p></div></header><div className="cover-grid">{albums.map((album) => <button key={`${album.name}-${album.artist}`} className="cover-card" type="button" onClick={() => player.playTrack(album.tracks[0].id, album.tracks.map((track) => track.id))}><span className="cover-card-media"><Artwork src={album.cover} alt={album.name} /><i><Play weight="fill" /></i></span><strong>{album.name}</strong><span>{album.artist} · {album.tracks.length} тр.</span></button>)}</div></div>
+  );
+}
+
+function ArtistsView({ tracks, player }: { tracks: Track[]; player: ReturnType<typeof useAuralisPlayer> }) {
+  const artists = Array.from(tracks.reduce((map, track) => {
+    const current = map.get(track.artist) ?? { name: track.artist, cover: track.cover, tracks: [] as Track[] };
+    current.tracks.push(track);
+    map.set(track.artist, current);
+    return map;
+  }, new Map<string, { name: string; cover?: string; tracks: Track[] }>()).values());
+  return (
+    <div><header className="page-heading"><div><span className="eyebrow">Коллекция</span><h1>Исполнители</h1><p>{collectionLabel(artists.length, "исполнитель", "исполнителя", "исполнителей")}</p></div></header><div className="artist-grid">{artists.map((artist) => <button key={artist.name} className="artist-card" type="button" onClick={() => player.playTrack(artist.tracks[0].id, artist.tracks.map((track) => track.id))}><Artwork src={artist.cover} alt={artist.name} /><span><strong>{artist.name}</strong><small>{collectionLabel(artist.tracks.length, "трек", "трека", "треков")}</small></span><i><Play weight="fill" /></i></button>)}</div></div>
+  );
+}
+
+function PlaylistsView({ playlists, tracks, selected, selectedTracks, player, onSelect, onBack, onCreate, onRename, onDelete, onMove, onToggleFavorite, onAddToPlaylist }: {
+  playlists: Playlist[];
+  tracks: Track[];
+  selected?: Playlist;
+  selectedTracks: Track[];
+  player: ReturnType<typeof useAuralisPlayer>;
+  onSelect: (id: string) => void;
+  onBack: () => void;
+  onCreate: () => void;
+  onRename: (playlist: Playlist) => void;
+  onDelete: (playlist: Playlist) => void;
+  onMove: (from: number, to: number) => void;
+  onToggleFavorite: (id: string) => void;
+  onAddToPlaylist: (track: Track) => void;
+}) {
+  if (selected) {
+    return (
+      <div><header className="playlist-detail-heading"><button className="icon-button" type="button" onClick={onBack} aria-label="Назад к плейлистам"><ArrowLeft /></button><Artwork src={selectedTracks[0]?.cover} alt={selected.name} /><div><span className="eyebrow">{selected.demo ? "Демо-плейлист" : "Плейлист"}</span><h1>{selected.name}</h1><p>{collectionLabel(selectedTracks.length, "трек", "трека", "треков")}</p><div className="playlist-detail-actions"><button className="button button--primary" type="button" disabled={!selectedTracks.length} onClick={() => selectedTracks[0] && player.playTrack(selectedTracks[0].id, selectedTracks.map((track) => track.id))}><Play weight="fill" /> Слушать</button>{!selected.demo && <><button className="button" type="button" onClick={() => onRename(selected)}><PencilSimple /> Переименовать</button><button className="button button--danger" type="button" onClick={() => onDelete(selected)}><Trash /> Удалить</button></>}</div></div></header><TrackList tracks={selectedTracks} player={player} contextIds={selected.trackIds} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist} onMove={selected.demo ? undefined : onMove} emptyTitle="Плейлист пока пуст" emptyText="Добавьте треки из медиатеки." /></div>
+    );
+  }
+  return (
+    <div><header className="page-heading"><div><span className="eyebrow">Коллекция</span><h1>Плейлисты</h1><p>Собирайте музыку под настроение.</p></div><button className="button button--primary" type="button" onClick={onCreate}><Plus /> Новый плейлист</button></header><div className="playlist-grid">{playlists.map((playlist) => <PlaylistTile key={playlist.id} playlist={playlist} tracks={tracks} onClick={() => onSelect(playlist.id)} />)}<button className="playlist-create-card" type="button" onClick={onCreate}><Plus /><strong>Создать плейлист</strong><span>Пустой, только ваш</span></button></div></div>
+  );
+}
+
+function SimpleTrackView({ title, description, tracks, player, onToggleFavorite, onAddToPlaylist, onDelete, emptyTitle, emptyText }: {
+  title: string;
+  description: string;
+  tracks: Track[];
+  player: ReturnType<typeof useAuralisPlayer>;
+  onToggleFavorite: (id: string) => void;
+  onAddToPlaylist: (track: Track) => void;
+  onDelete: (track: Track) => void;
+  emptyTitle: string;
+  emptyText: string;
+}) {
+  return <div><header className="page-heading"><div><span className="eyebrow">Медиатека</span><h1>{title}</h1><p>{description}</p></div></header><TrackList tracks={tracks} player={player} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist} onDelete={onDelete} emptyTitle={emptyTitle} emptyText={emptyText} /></div>;
+}
+
+function AlbumTile({ track, onPlay }: { track: Track; onPlay: () => void }) {
+  return <button className="album-tile" type="button" onClick={onPlay}><span><Artwork src={track.cover} alt={track.album} /><i><Play weight="fill" /></i>{track.source === "demo" && <em>Демо</em>}</span><strong>{track.title}</strong><small>{track.artist}</small></button>;
+}
+
+function PlaylistTile({ playlist, tracks, onClick }: { playlist: Playlist; tracks: Track[]; onClick: () => void }) {
+  const covers = playlist.trackIds.slice(0, 4).map((id) => tracks.find((track) => track.id === id)?.cover).filter(Boolean) as string[];
+  // Playlist mosaics can contain object URLs and artwork embedded in local files.
+  // eslint-disable-next-line @next/next/no-img-element
+  return <button className="playlist-tile" type="button" onClick={onClick}><span className={`playlist-mosaic count-${Math.min(covers.length, 4)}`}>{covers.length ? covers.map((cover, index) => <img key={`${cover}-${index}`} src={cover} alt="" />) : <i><PlaylistIcon weight="duotone" /></i>}</span><span className="playlist-tile-copy"><strong>{playlist.name}</strong><small>{collectionLabel(playlist.trackIds.length, "трек", "трека", "треков")}{playlist.demo ? " · Демо" : ""}</small></span><Play weight="fill" /></button>;
+}
+
+function MobileNav({ view, setView, onSettings }: { view: LibraryView; setView: (view: LibraryView) => void; onSettings: () => void }) {
+  const items: Array<{ view?: LibraryView; label: string; icon: ReactNode; action?: () => void }> = [
+    { view: "home", label: "Главная", icon: <House /> },
+    { view: "tracks", label: "Треки", icon: <MusicNotes /> },
+    { view: "albums", label: "Альбомы", icon: <VinylRecord /> },
+    { view: "playlists", label: "Плейлисты", icon: <PlaylistIcon /> },
+    { label: "Настройки", icon: <GearSix />, action: onSettings },
+  ];
+  return <nav className="mobile-nav" aria-label="Мобильная навигация">{items.map((item) => <button key={item.label} type="button" className={item.view === view ? "is-active" : ""} onClick={() => item.view ? setView(item.view) : item.action?.()} aria-current={item.view === view ? "page" : undefined}>{item.icon}<span>{item.label}</span></button>)}</nav>;
+}
+
+function Modal({ title, description, onClose, children, wide = false }: { title: string; description?: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><section className={`modal ${wide ? "modal--wide" : ""}`} role="dialog" aria-modal="true" aria-label={title}><header><div><h2>{title}</h2>{description && <p>{description}</p>}</div><button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть"><X /></button></header>{children}</section></div>;
+}
+
+function ImportProgress({ progress }: { progress: { done: number; total: number } }) {
+  const percent = Math.round(progress.done / progress.total * 100);
+  return <div className="import-progress" role="status"><div><UploadSimple weight="duotone" /><span><strong>Собираем медиатеку</strong><small>{progress.done} из {progress.total} файлов</small></span><b>{percent}%</b></div><i><span style={{ width: `${percent}%` }} /></i></div>;
+}
+
+function ImportReport({ report, onClose }: { report: ImportResult; onClose: () => void }) {
+  return <Modal title="Импорт завершён" description="Auralis сохранил всё, что удалось корректно прочитать." onClose={onClose}><div className="report-grid"><div><CheckCircle weight="duotone" /><strong>{report.imported.length}</strong><span>Добавлено</span></div><div><ClockCounterClockwise weight="duotone" /><strong>{report.duplicates}</strong><span>Дубликаты</span></div><div><WarningCircle weight="duotone" /><strong>{report.unsupported + report.failed.length}</strong><span>Пропущено</span></div></div>{report.failed.length > 0 && <div className="error-list"><strong>Не удалось прочитать</strong>{report.failed.slice(0, 6).map((error) => <div key={error.name}><FileAudio /><span><b>{error.name}</b><small>{error.reason}</small></span></div>)}</div>}<button className="button button--primary button--full" type="button" onClick={onClose}>Готово</button></Modal>;
+}
+
+function AuthModal({ sessionEmail, onSession, onClose }: { sessionEmail?: string; onSession: (email?: string) => void; onClose: () => void }) {
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setError("");
+    if (!email.includes("@")) return setError("Введите корректную почту");
+    if (password.length < 6) return setError("Пароль должен содержать не менее 6 символов");
+    setBusy(true);
+    try {
+      const normalized = email.trim().toLowerCase();
+      const existing = await getUser(normalized);
+      if (mode === "register") {
+        if (existing) throw new Error("Профиль с этой почтой уже существует на устройстве");
+        const user = await createPasswordRecord(normalized, password);
+        await saveUser(user);
+      } else {
+        if (!existing) throw new Error("Локальный профиль не найден");
+        const hash = await hashPassword(password, existing.salt);
+        if (hash !== existing.passwordHash) throw new Error("Неверный пароль");
+      }
+      await setSessionEmail(normalized);
+      onSession(normalized);
+    } catch (submissionError) {
+      setError(submissionError instanceof Error ? submissionError.message : "Не удалось войти");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (sessionEmail) {
+    return <Modal title="Локальный профиль" description="Профиль помогает отделить настройки на этом устройстве. Облачной синхронизации нет." onClose={onClose}><div className="account-card"><UserCircle weight="duotone" /><div><strong>{sessionEmail}</strong><span>Активен на этом устройстве</span></div><CheckCircle weight="fill" /></div><button className="button button--full" type="button" onClick={async () => { await setSessionEmail(undefined); onSession(undefined); }}>Выйти из профиля</button></Modal>;
+  }
+
+  return <Modal title={mode === "login" ? "Войти в локальный профиль" : "Создать локальный профиль"} description="Регистрация необязательна: медиатека работает и без неё." onClose={onClose}><div className="auth-tabs"><button type="button" className={mode === "login" ? "is-active" : ""} onClick={() => { setMode("login"); setError(""); }}>Вход</button><button type="button" className={mode === "register" ? "is-active" : ""} onClick={() => { setMode("register"); setError(""); }}>Регистрация</button></div><form className="form-stack" onSubmit={(event) => void submit(event)}><label><span>Почта</span><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" placeholder="you@example.com" /></label><label><span>Пароль</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === "login" ? "current-password" : "new-password"} placeholder="Не менее 6 символов" /></label>{error && <p className="form-error"><WarningCircle /> {error}</p>}<button className="button button--primary button--full" type="submit" disabled={busy}><LockKey /> {busy ? "Проверяем..." : mode === "login" ? "Войти" : "Создать профиль"}</button></form><p className="local-note"><CloudSlash /> Почта и хеш пароля хранятся только в IndexedDB этого браузера.</p></Modal>;
+}
+
+function SettingsModal({ settings, storage, onUpdate, onPersist, onReset, onClose }: { settings: AppSettings; storage: { usage: number; quota: number; persistent: boolean }; onUpdate: (settings: AppSettings) => void; onPersist: () => void; onReset: () => void; onClose: () => void }) {
+  const ratio = storage.quota ? storage.usage / storage.quota * 100 : 0;
+  return <Modal title="Настройки" description="Все параметры применяются только на этом устройстве." onClose={onClose}><div className="settings-list"><label className="settings-row"><span><MusicNotes /><i><strong>Показывать демотреки</strong><small>Вымышленная музыка отделена от вашей коллекции</small></i></span><input type="checkbox" checked={!settings.hideDemo} onChange={(event) => onUpdate({ ...settings, hideDemo: !event.target.checked })} /></label><label className="settings-row"><span><Waveform /><i><strong>Уменьшить анимацию</strong><small>Меньше движения и плавных переходов</small></i></span><input type="checkbox" checked={settings.reduceMotion} onChange={(event) => onUpdate({ ...settings, reduceMotion: event.target.checked })} /></label><div className="storage-card"><div><span><HardDrives /><strong>Хранилище браузера</strong></span><b>{formatBytes(storage.usage)} / {formatBytes(storage.quota)}</b></div><i><span style={{ width: `${Math.min(100, ratio)}%` }} /></i><p>{storage.persistent ? <><Check /> Хранилище закреплено браузером</> : "Браузер может очистить данные при нехватке места"}</p><button className="button" type="button" onClick={onPersist} disabled={storage.persistent}>{storage.persistent ? "Уже закреплено" : "Защитить хранилище"}</button></div><button className="button button--danger button--full" type="button" onClick={onReset}><Trash /> Очистить локальную медиатеку</button></div></Modal>;
+}
+
+function ConfirmModal({ title, description, confirmLabel, onConfirm, onClose }: { title: string; description: string; confirmLabel: string; onConfirm: () => void; onClose: () => void }) {
+  return <Modal title={title} description={description} onClose={onClose}><div className="modal-actions"><button className="button" type="button" onClick={onClose}>Отмена</button><button className="button button--danger" type="button" onClick={onConfirm}><Trash /> {confirmLabel}</button></div></Modal>;
+}
+
+function PlaylistNameModal({ dialog, onSubmit, onClose }: { dialog: { mode: "create" | "rename"; playlist?: Playlist }; onSubmit: (name: string) => void; onClose: () => void }) {
+  const [name, setName] = useState(dialog.playlist?.name ?? "");
+  return <Modal title={dialog.mode === "create" ? "Новый плейлист" : "Переименовать плейлист"} onClose={onClose}><form className="form-stack" onSubmit={(event) => { event.preventDefault(); onSubmit(name); }}><label><span>Название</span><input autoFocus value={name} onChange={(event) => setName(event.target.value)} maxLength={60} placeholder="Например, Ночной город" /></label><button className="button button--primary button--full" type="submit" disabled={!name.trim()}>{dialog.mode === "create" ? <Plus /> : <PencilSimple />} {dialog.mode === "create" ? "Создать" : "Сохранить"}</button></form></Modal>;
+}
+
+function AddToPlaylistModal({ track, playlists, onAdd, onCreate, onClose }: { track: Track; playlists: Playlist[]; onAdd: (playlistId: string, track: Track) => void; onCreate: (name: string, track: Track) => void; onClose: () => void }) {
+  const [name, setName] = useState("");
+  return <Modal title="Добавить в плейлист" description={`«${track.title}» · ${track.artist}`} onClose={onClose}>{playlists.length > 0 && <div className="playlist-picker">{playlists.map((playlist) => <button key={playlist.id} type="button" onClick={() => onAdd(playlist.id, track)}><PlaylistIcon /><span><strong>{playlist.name}</strong><small>{collectionLabel(playlist.trackIds.length, "трек", "трека", "треков")}</small></span><Plus /></button>)}</div>}<form className="inline-create" onSubmit={(event) => { event.preventDefault(); onCreate(name, track); }}><input value={name} onChange={(event) => setName(event.target.value)} placeholder="Новый плейлист" aria-label="Название нового плейлиста" /><button className="button button--primary" type="submit" disabled={!name.trim()}><Plus /> Создать</button></form></Modal>;
+}
+
+function NowPlayingModal({ player, track, onClose, onQueue, onToggleFavorite }: { player: ReturnType<typeof useAuralisPlayer>; track: Track; onClose: () => void; onQueue: () => void; onToggleFavorite: (id: string) => void }) {
+  return <div className="now-playing" role="dialog" aria-modal="true" aria-label="Текущий трек"><div className="now-playing-ambient" style={{ backgroundImage: track.cover ? `url(${track.cover})` : undefined }} /><header><button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть"><CaretDown /></button><span>Сейчас играет</span><button className="icon-button" type="button" onClick={onQueue} aria-label="Открыть очередь"><ListBullets /></button></header><div className="now-playing-body"><Artwork src={track.cover} alt={track.album} /><div className="now-playing-copy"><div><h2>{track.title}</h2><p>{track.artist}</p></div><button className={`icon-button ${track.favorite ? "is-active" : ""}`} type="button" onClick={() => onToggleFavorite(track.id)} aria-label="Любимый трек"><Heart weight={track.favorite ? "fill" : "regular"} /></button></div><input className="range" type="range" min="0" max={Math.max(1, player.duration)} value={Math.min(player.currentTime, player.duration || 0)} step="0.1" onChange={(event) => player.seek(Number(event.currentTarget.value))} aria-label="Позиция воспроизведения" style={{ "--range-progress": `${player.duration ? player.currentTime / player.duration * 100 : 0}%` } as React.CSSProperties} /><div className="now-playing-times"><span>{formatDuration(player.currentTime)}</span><span>-{formatDuration(Math.max(0, player.duration - player.currentTime))}</span></div><div className="now-playing-controls"><button className={`icon-button ${player.shuffle ? "is-active" : ""}`} type="button" onClick={() => player.setShuffle(!player.shuffle)} aria-label="Перемешать"><Shuffle /></button><button className="icon-button" type="button" onClick={player.previous} aria-label="Предыдущий"><SkipBack weight="fill" /></button><button className="play-button play-button--large" type="button" onClick={player.togglePlay} aria-label={player.isPlaying ? "Пауза" : "Воспроизвести"}>{player.isPlaying ? <Pause weight="fill" /> : <Play weight="fill" />}</button><button className="icon-button" type="button" onClick={player.next} aria-label="Следующий"><SkipForward weight="fill" /></button><button className={`icon-button ${player.repeat !== "off" ? "is-active" : ""}`} type="button" onClick={player.cycleRepeat} aria-label="Режим повтора"><ClockCounterClockwise /></button></div></div></div>;
+}

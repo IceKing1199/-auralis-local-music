@@ -1,0 +1,236 @@
+import "jsmediatags/dist/jsmediatags.min.js";
+import type { ImportResult, Track } from "./types";
+
+interface MediaPicture {
+  data?: number[];
+  format?: string;
+}
+
+interface MediaTags {
+  track?: unknown;
+  title?: unknown;
+  artist?: unknown;
+  albumartist?: unknown;
+  album?: unknown;
+  year?: unknown;
+  genre?: unknown;
+  picture?: MediaPicture;
+}
+
+interface JsMediaTagsApi {
+  read(
+    file: Blob,
+    callbacks: {
+      onSuccess(result: { tags: Record<string, unknown> }): void;
+      onError(error: unknown): void;
+    },
+  ): void;
+}
+
+export interface ReadableFileHandle {
+  kind?: "file";
+  getFile(): Promise<File>;
+  queryPermission?(options: { mode: "read" }): Promise<PermissionState>;
+  requestPermission?(options: { mode: "read" }): Promise<PermissionState>;
+}
+
+export interface ReadableDirectoryHandle {
+  kind?: "directory";
+  values(): AsyncIterableIterator<ReadableFileHandle | ReadableDirectoryHandle>;
+}
+
+const supportedExtensions = new Set(["mp3", "wav", "aac", "m4a", "ogg", "oga", "flac"]);
+const accentPalette = ["#9b72ff", "#f27a68", "#5ca7d6", "#d59a72", "#a48bc8", "#79a99a"];
+
+function extensionOf(file: File) {
+  return file.name.split(".").pop()?.toLowerCase() ?? "";
+}
+
+function stripExtension(name: string) {
+  return name.replace(/\.[^.]+$/, "");
+}
+
+function canBrowserAttempt(file: File) {
+  if (!supportedExtensions.has(extensionOf(file))) return false;
+  const audio = document.createElement("audio");
+  if (!file.type) return true;
+  return audio.canPlayType(file.type) !== "" || file.type === "audio/flac";
+}
+
+async function digestId(file: File) {
+  const identity = `${file.name}:${file.size}:${file.lastModified}:${file.webkitRelativePath || ""}`;
+  if (globalThis.crypto?.subtle) {
+    try {
+      const hash = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
+      return `local:${Array.from(new Uint8Array(hash)).slice(0, 12).map((n) => n.toString(16).padStart(2, "0")).join("")}`;
+    } catch {
+      // Non-secure preview contexts can expose crypto without SubtleCrypto.
+    }
+  }
+
+  let primary = 0x811c9dc5;
+  let secondary = 0x9e3779b9;
+  for (let index = 0; index < identity.length; index += 1) {
+    const code = identity.charCodeAt(index);
+    primary = Math.imul(primary ^ code, 0x01000193);
+    secondary = Math.imul(secondary ^ code, 0x85ebca6b);
+  }
+  return `local:${(primary >>> 0).toString(16).padStart(8, "0")}${(secondary >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function readTags(file: File) {
+  return new Promise<MediaTags>((resolve) => {
+    const jsmediatags = (globalThis as typeof globalThis & { jsmediatags?: JsMediaTagsApi }).jsmediatags;
+    if (!jsmediatags) {
+      resolve({});
+      return;
+    }
+    jsmediatags.read(file, {
+      onSuccess: (result: { tags: Record<string, unknown> }) => resolve((result.tags ?? {}) as MediaTags),
+      onError: () => resolve({}),
+    });
+  });
+}
+
+function pictureToDataUrl(picture?: { data?: number[]; format?: string }) {
+  if (!picture?.data?.length) return undefined;
+  const bytes = new Uint8Array(picture.data);
+  let binary = "";
+  bytes.forEach((byte) => (binary += String.fromCharCode(byte)));
+  return `data:${picture.format || "image/jpeg"};base64,${btoa(binary)}`;
+}
+
+function readDuration(file: File) {
+  return new Promise<number>((resolve, reject) => {
+    const audio = document.createElement("audio");
+    const url = URL.createObjectURL(file);
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      audio.removeAttribute("src");
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("Файл не удалось прочитать"));
+    }, 12_000);
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const value = Number.isFinite(audio.duration) ? audio.duration : 0;
+      cleanup();
+      resolve(value);
+    };
+    audio.onerror = () => {
+      window.clearTimeout(timer);
+      cleanup();
+      reject(new Error("Формат не поддерживается этим браузером"));
+    };
+    audio.src = url;
+  });
+}
+
+async function parseTrack(file: File, fileHandle?: unknown): Promise<Track> {
+  const [id, tags, duration] = await Promise.all([digestId(file), readTags(file), readDuration(file)]);
+  const trackNumber = tags.track ? String(tags.track).split("/")[0] : "";
+  const title = String(tags.title || stripExtension(file.name)).trim();
+  const artist = String(tags.artist || tags.albumartist || "Неизвестный исполнитель").trim();
+  const album = String(tags.album || "Без альбома").trim();
+  const year = Number.parseInt(String(tags.year || ""), 10);
+  const paletteIndex = Number.parseInt(id.slice(-2), 16) % accentPalette.length;
+
+  return {
+    id,
+    title: trackNumber ? `${title}` : title,
+    artist,
+    album,
+    genre: Array.isArray(tags.genre) ? tags.genre.join(", ") : String(tags.genre || "Без жанра"),
+    year: Number.isFinite(year) ? year : undefined,
+    duration,
+    cover: pictureToDataUrl(tags.picture),
+    accent: accentPalette[paletteIndex],
+    source: fileHandle ? "handle" : "blob",
+    fileHandle,
+    audioBlob: fileHandle ? undefined : file,
+    fileName: file.name,
+    fileSize: file.size,
+    relativePath: file.webkitRelativePath || undefined,
+    addedAt: Date.now(),
+    playCount: 0,
+    favorite: false,
+  };
+}
+
+export async function importAudioFiles(
+  files: File[],
+  existingIds: Set<string>,
+  handles?: Map<File, unknown>,
+  onProgress?: (done: number, total: number) => void,
+): Promise<ImportResult> {
+  const result: ImportResult = { imported: [], duplicates: 0, unsupported: 0, failed: [] };
+  let done = 0;
+
+  for (let index = 0; index < files.length; index += 4) {
+    const batch = files.slice(index, index + 4);
+    const parsed = await Promise.all(
+      batch.map(async (file) => {
+        if (!canBrowserAttempt(file)) return { file, kind: "unsupported" as const };
+        try {
+          const id = await digestId(file);
+          if (existingIds.has(id)) return { file, kind: "duplicate" as const };
+          const track = await parseTrack(file, handles?.get(file));
+          existingIds.add(track.id);
+          return { file, kind: "track" as const, track };
+        } catch (error) {
+          return {
+            file,
+            kind: "failed" as const,
+            reason: error instanceof Error ? error.message : "Повреждённый файл",
+          };
+        }
+      }),
+    );
+
+    for (const item of parsed) {
+      done += 1;
+      if (item.kind === "track") result.imported.push(item.track);
+      if (item.kind === "duplicate") result.duplicates += 1;
+      if (item.kind === "unsupported") result.unsupported += 1;
+      if (item.kind === "failed") result.failed.push({ name: item.file.name, reason: item.reason });
+      onProgress?.(done, files.length);
+    }
+  }
+
+  return result;
+}
+
+export async function collectDirectoryFiles(directoryHandle: ReadableDirectoryHandle) {
+  const files: File[] = [];
+  const handles = new Map<File, unknown>();
+
+  async function walk(handle: ReadableDirectoryHandle) {
+    for await (const entry of handle.values()) {
+      if (entry.kind === "file") {
+        const file = await (entry as ReadableFileHandle).getFile();
+        files.push(file);
+        handles.set(file, entry);
+      } else if (entry.kind === "directory") {
+        await walk(entry as ReadableDirectoryHandle);
+      }
+    }
+  }
+
+  await walk(directoryHandle);
+  return { files, handles };
+}
+
+export function formatDuration(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
+}
+
+export function formatBytes(bytes: number) {
+  if (bytes === 0) return "0 Б";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} МБ`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} ГБ`;
+}
