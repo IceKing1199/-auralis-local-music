@@ -21,6 +21,7 @@ public class AuralisNativePlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPickerD
         CAPPluginMethod(name: "configureAudio", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pickMedia", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "deleteMedia", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "resolveMedia", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "updateNowPlaying", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "updatePlayback", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "clearNowPlaying", returnType: CAPPluginReturnPromise),
@@ -105,19 +106,32 @@ public class AuralisNativePlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPickerD
         }
     }
 
-    @objc func deleteMedia(_ call: CAPPluginCall) {
-        guard let uri = call.getString("uri"), let url = URL(string: uri) else {
+    @objc func resolveMedia(_ call: CAPPluginCall) {
+        guard let reference = call.getString("uri") else {
             call.reject("Не указан локальный файл")
             return
         }
 
         do {
-            let mediaRoot = try mediaRootDirectory().standardizedFileURL
-            let target = url.standardizedFileURL
-            guard target.path.hasPrefix(mediaRoot.path + "/") else {
-                call.reject("Разрешено удалять только файлы Auralis")
+            let target = try mediaURL(for: reference)
+            guard FileManager.default.fileExists(atPath: target.path) else {
+                call.reject("Локальный файл больше недоступен")
                 return
             }
+            call.resolve(["uri": target.absoluteString])
+        } catch {
+            call.reject("Не удалось открыть локальный файл", nil, error)
+        }
+    }
+
+    @objc func deleteMedia(_ call: CAPPluginCall) {
+        guard let reference = call.getString("uri") else {
+            call.reject("Не указан локальный файл")
+            return
+        }
+
+        do {
+            let target = try mediaURL(for: reference)
             if FileManager.default.fileExists(atPath: target.path) {
                 try FileManager.default.removeItem(at: target)
             }
@@ -207,6 +221,7 @@ public class AuralisNativePlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPickerD
             withIntermediateDirectories: true
         )
         let destinationURL = destinationDirectory.appendingPathComponent(storedName)
+        let relativeReference = "\(scopeKey)/\(storedName)"
 
         if !FileManager.default.fileExists(atPath: destinationURL.path) {
             try coordinatedCopy(from: sourceURL, to: destinationURL)
@@ -238,7 +253,7 @@ public class AuralisNativePlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPickerD
 
         var result: JSObject = [
             "fingerprint": "local:\(fingerprint)",
-            "uri": destinationURL.absoluteString,
+            "uri": relativeReference,
             "fileName": originalName,
             "fileSize": fileSize,
             "mimeType": contentType?.preferredMIMEType ?? "application/octet-stream",
@@ -252,6 +267,41 @@ public class AuralisNativePlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPickerD
             result["cover"] = artwork
         }
         return result
+    }
+
+    private func mediaURL(for reference: String) throws -> URL {
+        let mediaRoot = try mediaRootDirectory().standardizedFileURL
+        let relativeReference: String
+
+        if let fileURL = URL(string: reference), fileURL.isFileURL {
+            let marker = "/AuralisMedia/"
+            guard let markerRange = fileURL.path.range(of: marker) else {
+                throw invalidMediaReference()
+            }
+            relativeReference = String(fileURL.path[markerRange.upperBound...])
+        } else {
+            relativeReference = reference.removingPercentEncoding ?? reference
+        }
+
+        guard !relativeReference.isEmpty, !relativeReference.hasPrefix("/") else {
+            throw invalidMediaReference()
+        }
+
+        let target = mediaRoot
+            .appendingPathComponent(relativeReference)
+            .standardizedFileURL
+        guard target.path.hasPrefix(mediaRoot.path + "/") else {
+            throw invalidMediaReference()
+        }
+        return target
+    }
+
+    private func invalidMediaReference() -> NSError {
+        NSError(
+            domain: "Auralis",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Недопустимый путь локального файла"]
+        )
     }
 
     private func mediaRootDirectory() throws -> URL {

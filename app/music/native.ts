@@ -38,6 +38,7 @@ interface AuralisNativePlugin {
   configureAudio(): Promise<void>;
   pickMedia(options: { scope: string }): Promise<NativeImportResponse>;
   deleteMedia(options: { uri: string }): Promise<void>;
+  resolveMedia(options: { uri: string }): Promise<{ uri: string }>;
   updateNowPlaying(options: {
     title: string;
     artist: string;
@@ -72,8 +73,10 @@ export async function pickNativeMedia(scope: string) {
   return AuralisNative.pickMedia({ scope });
 }
 
-export function nativeMediaSource(uri: string) {
-  return isNativeIOS ? Capacitor.convertFileSrc(uri) : uri;
+export async function nativeMediaSource(uri: string) {
+  if (!isNativeIOS) return uri;
+  const resolved = await AuralisNative.resolveMedia({ uri });
+  return Capacitor.convertFileSrc(resolved.uri);
 }
 
 export async function deleteNativeMedia(uri?: string) {

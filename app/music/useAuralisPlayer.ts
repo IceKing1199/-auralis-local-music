@@ -38,7 +38,7 @@ async function resolveTrackSource(track: Track) {
     return { src: URL.createObjectURL(file), revoke: true };
   }
   if (track.source === "native" && track.nativeUri) {
-    return { src: nativeMediaSource(track.nativeUri), revoke: false };
+    return { src: await nativeMediaSource(track.nativeUri), revoke: false };
   }
   throw new Error("Источник трека больше недоступен");
 }

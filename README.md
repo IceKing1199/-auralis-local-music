@@ -29,6 +29,18 @@ In Xcode, choose the `App` target, select your development team under
 build to TestFlight/App Store Connect. Signing certificates and Apple account
 credentials are intentionally not stored in this repository.
 
+### Sideloadly
+
+The `iOS Build` workflow produces an unsigned ARM64 artifact named
+`auralis.ipa`. Sideloadly signs that file locally during installation using
+the owner's Apple ID; no Apple credentials are uploaded to GitHub.
+
+To retain accounts, playlists, lyrics, covers, and imported media between
+versions, install updates over the existing app with the same Apple ID and the
+same bundle identifier (`com.iceking1199.auralis`). Do not uninstall Auralis
+before updating and do not enable Sideloadly's bundle-ID changing option.
+Imported media uses update-safe relative references inside Application Support.
+
 A clean full-stack starter running on
 [vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
 Drizzle support.
