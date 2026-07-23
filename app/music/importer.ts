@@ -1,5 +1,6 @@
 import "jsmediatags/dist/jsmediatags.min.js";
 import { scopedTrackId } from "./db";
+import type { NativeImportFailure, NativeMediaItem } from "./native";
 import type { ImportResult, LibraryScope, Track } from "./types";
 
 interface MediaPicture {
@@ -224,6 +225,50 @@ export async function importMediaFiles(
       if (item.kind === "failed") result.failed.push({ name: item.file.name, reason: item.reason });
       onProgress?.(done, files.length);
     }
+  }
+
+  return result;
+}
+
+export function importNativeMediaItems(
+  items: NativeMediaItem[],
+  failures: NativeImportFailure[],
+  existingFingerprints: Set<string>,
+  scope: LibraryScope,
+): ImportResult {
+  const result: ImportResult = {
+    imported: [],
+    duplicates: 0,
+    unsupported: 0,
+    failed: failures,
+  };
+
+  for (const item of items) {
+    if (existingFingerprints.has(item.fingerprint)) {
+      result.duplicates += 1;
+      continue;
+    }
+    existingFingerprints.add(item.fingerprint);
+    const paletteIndex = Number.parseInt(item.fingerprint.slice(-2), 16) % accentPalette.length;
+    result.imported.push({
+      id: scopedTrackId(scope, item.fingerprint),
+      ownerId: scope,
+      fingerprint: item.fingerprint,
+      title: item.title || stripExtension(item.fileName),
+      artist: item.artist || "Неизвестный исполнитель",
+      album: item.album || "Без альбома",
+      genre: item.genre || "Без жанра",
+      duration: item.duration,
+      cover: item.cover,
+      accent: accentPalette[Number.isFinite(paletteIndex) ? paletteIndex : 0],
+      source: "native",
+      nativeUri: item.uri,
+      fileName: item.fileName,
+      fileSize: item.fileSize,
+      addedAt: Date.now(),
+      playCount: 0,
+      favorite: false,
+    });
   }
 
   return result;

@@ -1,4 +1,33 @@
-# vinext-starter
+# Auralis
+
+Auralis is a local-first music library for the web and iOS. Imported media,
+artwork, lyrics, playlists, listening history, and account-specific libraries
+stay on the device.
+
+## iOS / IPA
+
+The iOS app is built with Capacitor and supports iOS 15 or newer. The native
+layer adds:
+
+- importing multiple audio or video files through the iOS Files picker;
+- copying selected media into the app's Application Support directory;
+- background audio;
+- lock-screen metadata, play, pause, seek, previous, and next controls;
+- native app icons and launch artwork.
+
+Prepare the Xcode project:
+
+```sh
+npm ci
+npm run ios:verify
+npm run ios:open
+```
+
+In Xcode, choose the `App` target, select your development team under
+**Signing & Capabilities**, and keep the bundle identifier unique. Use
+**Product → Archive → Distribute App** to create a signed IPA or upload the
+build to TestFlight/App Store Connect. Signing certificates and Apple account
+credentials are intentionally not stored in this repository.
 
 A clean full-stack starter running on
 [vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and

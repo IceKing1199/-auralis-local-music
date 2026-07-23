@@ -10,14 +10,19 @@
     "dev": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vite",
     "build": "bash scripts/build-verified.sh",
     "build:static": "vite build --config vite.static.config.ts",
+    "ios:sync": "npm run build:static && cap sync ios",
+    "ios:open": "npm run ios:sync && cap open ios",
+    "ios:verify": "npm run build:static && cap sync ios && node scripts/verify-ios.mjs",
     "preview:static": "vite preview --config vite.static.config.ts",
     "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext start",
     "test": "npm run build && node --test tests/rendered-html.test.mjs",
     "validate:artifact": "bash scripts/validate-artifact.sh",
-    "lint": "bash scripts/sites-env.sh -- eslint . --ignore-pattern dist --ignore-pattern dist-static --ignore-pattern .next",
+    "lint": "bash scripts/sites-env.sh -- eslint . --ignore-pattern dist --ignore-pattern dist-static --ignore-pattern .next --ignore-pattern ios/App/App/public --ignore-pattern ios/DerivedData",
     "db:generate": "bash scripts/sites-env.sh -- drizzle-kit generate"
   },
   "dependencies": {
+    "@capacitor/app": "^8.1.1",
+    "@capacitor/core": "^8.4.2",
     "@phosphor-icons/react": "^2.1.10",
     "drizzle-orm": "0.45.2",
     "idb": "^8.0.3",
@@ -27,6 +32,8 @@
     "react-dom": "19.2.6"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.4.2",
+    "@capacitor/ios": "^8.4.2",
     "@cloudflare/vite-plugin": "1.37.1",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",

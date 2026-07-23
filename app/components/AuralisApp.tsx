@@ -65,8 +65,19 @@ import {
   saveUser,
   setSessionEmail,
 } from "../music/db";
-import { collectDirectoryFiles, formatBytes, formatDuration, importMediaFiles } from "../music/importer";
+import {
+  collectDirectoryFiles,
+  formatBytes,
+  formatDuration,
+  importMediaFiles,
+  importNativeMediaItems,
+} from "../music/importer";
 import type { ReadableDirectoryHandle, ReadableFileHandle } from "../music/importer";
+import {
+  deleteNativeMedia,
+  isNativeIOS,
+  pickNativeMedia,
+} from "../music/native";
 import { prepareCover } from "../music/artwork";
 import { lyricsPreview, parseLyrics } from "../music/lyrics";
 import type { AppSettings, ImportResult, LibraryView, PlayerSnapshot, Playlist, Track } from "../music/types";
@@ -240,7 +251,7 @@ export default function AuralisApp() {
       }
     };
     void loadInitialData().catch(() => active && setLoadError("Локальное хранилище недоступно. Проверьте настройки приватности браузера."));
-    if ("serviceWorker" in navigator) {
+    if (!isNativeIOS && "serviceWorker" in navigator) {
       void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => undefined);
     }
     return () => {
@@ -422,7 +433,28 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
 
   const pickFiles = useCallback(async () => {
     try {
-      if ("showOpenFilePicker" in window) {
+      if (isNativeIOS) {
+        setImportMenuOpen(false);
+        const response = await pickNativeMedia(libraryScope);
+        if (!response.items.length && !response.failed.length) return;
+        const existing = new Set(userTracks.map((track) => track.fingerprint ?? track.id));
+        const result = importNativeMediaItems(
+          response.items,
+          response.failed,
+          existing,
+          libraryScope,
+        );
+        if (result.imported.length) {
+          await saveTracks(result.imported, libraryScope);
+          setUserTracks((current) => [...result.imported, ...current]);
+          notify(collectionLabel(result.imported.length, "трек добавлен", "трека добавлено", "треков добавлено"));
+        }
+        if (result.failed.length || result.duplicates) setImportReport(result);
+        if (!result.imported.length && !result.failed.length && result.duplicates) {
+          notify("Эти треки уже есть в медиатеке");
+        }
+        void refreshStorage();
+      } else if ("showOpenFilePicker" in window) {
         const picker = window as PickerWindow;
         const handles = await picker.showOpenFilePicker!({
           multiple: true,
@@ -442,11 +474,14 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     } catch (error) {
       if ((error as DOMException)?.name !== "AbortError") notify("Не удалось открыть файловый диалог");
     }
-  }, [notify, processFiles]);
+  }, [libraryScope, notify, processFiles, refreshStorage, userTracks]);
 
   const pickFolder = useCallback(async () => {
     try {
-      if ("showDirectoryPicker" in window) {
+      if (isNativeIOS) {
+        notify("На iPhone выберите один или несколько файлов из нужной папки");
+        await pickFiles();
+      } else if ("showDirectoryPicker" in window) {
         const directory = await (window as PickerWindow).showDirectoryPicker!({ mode: "read" });
         const collected = await collectDirectoryFiles(directory);
         await processFiles(collected.files, collected.handles);
@@ -456,7 +491,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     } catch (error) {
       if ((error as DOMException)?.name !== "AbortError") notify("Доступ к папке не получен");
     }
-  }, [notify, processFiles]);
+  }, [notify, pickFiles, processFiles]);
 
   const toggleFavorite = useCallback((trackId: string) => {
     setUserTracks((current) => {
@@ -501,7 +536,10 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     }));
     player.setQueue(player.queue.filter((id) => !ids.has(id)));
     setPlaylistTarget((current) => current && ids.has(current.id) ? null : current);
-    void Promise.all(tracksToRemove.map((track) => deleteTrack(track.id, libraryScope))).then(refreshStorage);
+    void Promise.all(tracksToRemove.flatMap((track) => [
+      deleteTrack(track.id, libraryScope),
+      deleteNativeMedia(track.nativeUri),
+    ])).then(refreshStorage);
     notify(successMessage);
   }, [libraryScope, notify, player, refreshStorage]);
 
@@ -642,6 +680,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
   }, [notify, refreshStorage]);
 
   const resetLibrary = useCallback(async () => {
+    await Promise.allSettled(userTracks.map((track) => deleteNativeMedia(track.nativeUri)));
     await resetLocalData(libraryScope);
     setUserTracks([]);
     setUserPlaylists([]);
@@ -650,7 +689,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
     setShowResetConfirm(false);
     setShowSettings(false);
     notify(sessionEmail ? "Медиатека аккаунта очищена" : "Гостевая медиатека очищена");
-  }, [libraryScope, notify, player, sessionEmail]);
+  }, [libraryScope, notify, player, sessionEmail, userTracks]);
 
   const appStyle = { "--accent": dynamicAccent } as React.CSSProperties;
   const currentTrack = player.currentTrack ?? tracks[0];
@@ -678,7 +717,7 @@ function LoadedAuralis({ initial }: { initial: InitialData }) {
         void processFiles(Array.from(event.dataTransfer.files));
       }}
     >
-      <audio ref={audioRef} className="visually-hidden" preload="metadata" />
+      <audio ref={audioRef} className="visually-hidden" preload="metadata" playsInline />
       <input
         ref={fileInputRef}
         className="visually-hidden"
