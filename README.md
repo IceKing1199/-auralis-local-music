@@ -1,4 +1,45 @@
-# vinext-starter
+# Auralis
+
+Auralis is a local-first music library for the web and iOS. Imported media,
+artwork, lyrics, playlists, listening history, and account-specific libraries
+stay on the device.
+
+## iOS / IPA
+
+The iOS app is built with Capacitor and supports iOS 15 or newer. The native
+layer adds:
+
+- importing multiple audio or video files through the iOS Files picker;
+- copying selected media into the app's Application Support directory;
+- background audio;
+- lock-screen metadata, play, pause, seek, previous, and next controls;
+- native app icons and launch artwork.
+
+Prepare the Xcode project:
+
+```sh
+npm ci
+npm run ios:verify
+npm run ios:open
+```
+
+In Xcode, choose the `App` target, select your development team under
+**Signing & Capabilities**, and keep the bundle identifier unique. Use
+**Product → Archive → Distribute App** to create a signed IPA or upload the
+build to TestFlight/App Store Connect. Signing certificates and Apple account
+credentials are intentionally not stored in this repository.
+
+### Sideloadly
+
+The `iOS Build` workflow produces an unsigned ARM64 artifact named
+`auralis.ipa`. Sideloadly signs that file locally during installation using
+the owner's Apple ID; no Apple credentials are uploaded to GitHub.
+
+To retain accounts, playlists, lyrics, covers, and imported media between
+versions, install updates over the existing app with the same Apple ID and the
+same bundle identifier (`com.iceking1199.auralis`). Do not uninstall Auralis
+before updating and do not enable Sideloadly's bundle-ID changing option.
+Imported media uses update-safe relative references inside Application Support.
 
 A clean full-stack starter running on
 [vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and

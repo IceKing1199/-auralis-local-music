@@ -20,14 +20,25 @@ interface AuralisDB extends DBSchema {
   };
 }
 
+const AURALIS_DB_NAME = "auralis-library";
+const AURALIS_DB_VERSION = 1;
+
 const dbPromise = typeof window === "undefined"
   ? null
-  : openDB<AuralisDB>("auralis-library", 1, {
+  : openDB<AuralisDB>(AURALIS_DB_NAME, AURALIS_DB_VERSION, {
       upgrade(db) {
-        db.createObjectStore("tracks", { keyPath: "id" });
-        db.createObjectStore("playlists", { keyPath: "id" });
-        db.createObjectStore("kv");
-        db.createObjectStore("users", { keyPath: "email" });
+        if (!db.objectStoreNames.contains("tracks")) {
+          db.createObjectStore("tracks", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("playlists")) {
+          db.createObjectStore("playlists", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("kv")) {
+          db.createObjectStore("kv");
+        }
+        if (!db.objectStoreNames.contains("users")) {
+          db.createObjectStore("users", { keyPath: "email" });
+        }
       },
     });
 

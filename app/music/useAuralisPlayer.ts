@@ -3,6 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { ReadableFileHandle } from "./importer";
+import {
+  clearNativeNowPlaying,
+  configureNativeAudio,
+  listenForNativeBackground,
+  listenForNativeRemoteCommands,
+  nativeMediaSource,
+  updateNativeNowPlaying,
+  updateNativePlayback,
+} from "./native";
 import type { PlayerSnapshot, RepeatMode, Track } from "./types";
 
 interface PlayerOptions {
@@ -27,6 +36,9 @@ async function resolveTrackSource(track: Track) {
     }
     const file = await handle.getFile();
     return { src: URL.createObjectURL(file), revoke: true };
+  }
+  if (track.source === "native" && track.nativeUri) {
+    return { src: await nativeMediaSource(track.nativeUri), revoke: false };
   }
   throw new Error("Источник трека больше недоступен");
 }
@@ -94,6 +106,9 @@ export function useAuralisPlayer({
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    void configureNativeAudio().catch(() => {
+      onError("iOS не смог включить фоновое воспроизведение");
+    });
     audio.preload = "metadata";
     audio.volume = initialSnapshot?.volume ?? 0.72;
     audio.muted = initialSnapshot?.muted ?? false;
@@ -102,7 +117,7 @@ export function useAuralisPlayer({
       audio.removeAttribute("src");
       if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     };
-  }, [audioRef, initialSnapshot?.muted, initialSnapshot?.volume]);
+  }, [audioRef, initialSnapshot?.muted, initialSnapshot?.volume, onError]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -267,6 +282,23 @@ export function useAuralisPlayer({
     });
   }, [currentTrack]);
 
+  useEffect(() => {
+    if (!currentTrack) {
+      void clearNativeNowPlaying();
+      return;
+    }
+    void updateNativeNowPlaying({
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      duration: duration || currentTrack.duration,
+      artwork: currentTrack.cover,
+    });
+  }, [
+    currentTrack,
+    duration,
+  ]);
+
   const playTrack = useCallback((trackId: string, context?: string[]) => {
     if (context?.length) setQueue(context);
     if (trackId === effectiveCurrentTrackId) {
@@ -341,6 +373,59 @@ export function useAuralisPlayer({
       return next;
     });
   }, []);
+
+  const playbackSecond = Math.floor(currentTime);
+
+  useEffect(() => {
+    void updateNativePlayback({
+      isPlaying,
+      position: playbackSecond,
+      duration: duration || currentTrack?.duration || 0,
+    });
+  }, [currentTrack?.duration, duration, isPlaying, playbackSecond]);
+
+  useEffect(() => {
+    let disposed = false;
+    let removeListener = () => undefined;
+    void listenForNativeRemoteCommands((event) => {
+      if (event.command === "play") {
+        const audio = audioRef.current;
+        if (audio?.paused) void audio.play();
+      } else if (event.command === "pause") {
+        audioRef.current?.pause();
+      } else if (event.command === "toggle") {
+        togglePlay();
+      } else if (event.command === "previous") {
+        selectAdjacent(-1);
+      } else if (event.command === "next") {
+        selectAdjacent(1);
+      } else if (event.command === "seekBy") {
+        seek((audioRef.current?.currentTime ?? 0) + event.offset);
+      } else if (event.command === "seekTo") {
+        seek(event.position);
+      }
+    }).then((remove) => {
+      if (disposed) remove();
+      else removeListener = remove;
+    });
+    return () => {
+      disposed = true;
+      removeListener();
+    };
+  }, [audioRef, seek, selectAdjacent, togglePlay]);
+
+  useEffect(() => {
+    let disposed = false;
+    let removeListener = () => undefined;
+    void listenForNativeBackground(() => onSnapshot(snapshotRef.current)).then((remove) => {
+      if (disposed) remove();
+      else removeListener = remove;
+    });
+    return () => {
+      disposed = true;
+      removeListener();
+    };
+  }, [onSnapshot]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;

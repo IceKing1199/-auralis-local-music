@@ -30,9 +30,10 @@ export interface Track {
   duration: number;
   cover?: string;
   accent: string;
-  source: "blob" | "handle";
+  source: "blob" | "handle" | "native";
   audioBlob?: Blob;
   fileHandle?: unknown;
+  nativeUri?: string;
   fileName?: string;
   fileSize?: number;
   relativePath?: string;
